@@ -63,8 +63,8 @@ One OpenVTLA model, initialised from gc_A, is both teacher and student
 
 - teacher mode: the model with its tactile tokens;
 - student mode: the same weights with the tactile images zeroed and their tokens
-  masked out of attention. This is the deployed policy; its output provably does not
-  depend on touch (`tests/test_opsd.py`).
+  masked out of attention. This is the deployed policy; its output does not
+  depend on touch.
 
 Each step the student mode runs its own 10-step Euler sampler from noise (no
 gradient, identical to serving), a point x_j, j ~ U{0..9}, is taken from that
