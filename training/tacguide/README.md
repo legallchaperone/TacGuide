@@ -9,6 +9,7 @@ Additions on top of the bundled OpenVTLA training code (`training/run.py`,
 | `gc_B` | plain student, vision only | `training/tacguide.sh train gc_B <gpu>` |
 | `gc_C` | distilled student, w = 1 | `tacguide/train_distill.py gc_C` |
 | `gc_D_w<w>` | extrapolated student | `tacguide/train_distill.py gc_D_w2` |
+| `gc_OPSD` | on-policy self-distilled OpenVTLA, served with touch masked | `tacguide/train_opsd.py gc_OPSD` |
 
 On the training machine run `source training/tacguide_env.sh` first and use
 `$TG/venv/bin/python` from the repository root.
@@ -53,6 +54,35 @@ Plan checks:
 ... train_distill.py gc_D_w2 --exp-name hashcheck --steps 10 --no-save --no-wandb
 # memory: batch 64, 100 steps, base weights standing in for A and B
 ... train_distill.py gc_D_w2 --exp-name memtest --steps 100 --no-save --no-wandb --base-standin --summary memtest.json
+```
+
+## OPSD (on-policy self-distillation)
+
+One OpenVTLA model, initialised from gc_A, is both teacher and student
+(`tacguide/opsd.py`):
+
+- teacher mode: the model with its tactile tokens;
+- student mode: the same weights with the tactile images zeroed and their tokens
+  masked out of attention. This is the deployed policy; its output provably does not
+  depend on touch (`tests/test_opsd.py`).
+
+Each step the student mode runs its own 10-step Euler sampler from noise (no
+gradient, identical to serving), a point x_j, j ~ U{0..9}, is taken from that
+trajectory, and the student-mode velocity there is regressed on the teacher-mode
+velocity (stop-gradient). Pure OPSD: no demonstration or feature term. The tactile
+encoder is frozen. Nothing anchors teacher mode, so the log reports its drift:
+
+```bash
+$TG/venv/bin/python training/tacguide/train_opsd.py gc_OPSD --steps 5000 --save-interval 1000
+grep "opsd report" <log>   # teacher_fm, student_fm, gap_demo, gap_rollout
+```
+
+Serving (client keeps the vision+tactile deploy config; the clips are discarded):
+
+```bash
+$TG/venv/bin/python training/tacguide/serve_guided.py --strong gc_OPSD --step 1000 --port 8000
+$TG/venv/bin/python training/tacguide/serve_guided.py --strong gc_A --mask-touch --port 8000   # step 0
+$TG/venv/bin/python training/tacguide/serve_guided.py --strong gc_OPSD --teacher-mode --port 8000
 ```
 
 ## Guided inference

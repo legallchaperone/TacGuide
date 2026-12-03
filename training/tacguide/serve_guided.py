@@ -11,6 +11,12 @@
     # a single model behind the same seeded-noise wrapper (for like-for-like comparisons)
     $TG/venv/bin/python training/tacguide/serve_guided.py --strong gc_A --port 8000
 
+    # OPSD student: OpenVTLA with touch masked (client keeps the vision+tactile deploy
+    # config; the clips it sends are zeroed and masked before they reach the model)
+    $TG/venv/bin/python training/tacguide/serve_guided.py --strong gc_OPSD --port 8000
+    # the OPSD starting point: A itself with touch masked, no training
+    $TG/venv/bin/python training/tacguide/serve_guided.py --strong gc_A --mask-touch --port 8000
+
 Models are loaded through ``training/serve.py``. Each side defaults to the latest checkpoint
 of its run (``--strong-exp``, ``--weak-exp``),
 or takes a directory (``--strong-dir``, ``--weak-dir``). With ``--seed`` (default 0) the
@@ -45,9 +51,18 @@ def parse_args(argv=None):
     parser.add_argument("--host", default="0.0.0.0")
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--seed", type=int, default=0, help="noise seed; -1 leaves the noise unseeded")
+    touch = parser.add_mutually_exclusive_group()
+    touch.add_argument("--mask-touch", action="store_true", help="serve an OpenVTLA model with touch masked")
+    touch.add_argument("--teacher-mode", action="store_true", help="serve gc_OPSD with touch (its teacher mode)")
     args = parser.parse_args(argv)
     if (args.weak is None) != (args.w is None):
         parser.error("--weak and --w go together")
+    from tacguide import configs
+
+    if configs.parse_name(args.strong).is_opsd and not args.teacher_mode:
+        args.mask_touch = True
+    if args.mask_touch and args.weak is not None:
+        parser.error("--mask-touch serves a single model; drop --weak")
     return args
 
 
@@ -60,6 +75,12 @@ def build_policy(args):
     )
     logger.info("strong: %s from %s", args.strong, strong_dir)
     description = {"strong": args.strong, "strong_checkpoint": str(strong_dir)}
+    if args.mask_touch:
+        from tacguide.opsd import serve_touch_masked
+
+        policy = serve_touch_masked(policy)
+        logger.info("touch masked: tactile clips from the client are zeroed and masked out")
+        description["touch_masked"] = True
     if args.weak is not None:
         weak, weak_stats, weak_dir = configs.create_policy(
             args.weak, exp_name=args.weak_exp, checkpoint_dir=args.weak_dir, step=args.step
