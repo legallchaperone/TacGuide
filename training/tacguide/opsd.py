@@ -7,9 +7,10 @@
 
 Each training step, on a batch of demonstration observations:
 
-  1. Run the student mode's own Euler sampler from noise, without gradient and exactly
-     as ``PI0Pytorch.sample_actions`` does at inference, and keep the point x_j it
-     reaches after j steps, j ~ U{0, ..., K-1} per sample (K = 10 as in serving).
+  1. Run the student mode's own Euler sampler from noise, without gradient and with
+     the same loop as ``PI0Pytorch.sample_actions``, and keep the point x_j it reaches
+     after j steps, j ~ U{0, ..., K-1} per sample (K = 10 as in serving). The images
+     are the training-augmented ones (crop, rotation, colour), not serving's.
   2. Regress the student-mode velocity at (x_j, t_j) on the teacher-mode velocity at
      the same point, same pixels and same prompt. No gradient flows through the
      teacher side.

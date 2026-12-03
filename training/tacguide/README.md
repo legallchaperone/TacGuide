@@ -70,10 +70,10 @@ Each step the student mode runs its own 10-step Euler sampler from noise (no
 gradient, identical to serving), a point x_j, j ~ U{0..9}, is taken from that
 trajectory, and the student-mode velocity there is regressed on the teacher-mode
 velocity (stop-gradient). Pure OPSD: no demonstration or feature term. The tactile
-encoder is frozen. Nothing anchors teacher mode, so the log reports its drift:
+encoder is frozen. Learning rate: 250 warm-up steps to 2.5e-5, cosine to 2.5e-6. Nothing anchors teacher mode, so the log reports its drift:
 
 ```bash
-$TG/venv/bin/python training/tacguide/train_opsd.py gc_OPSD --steps 5000 --save-interval 1000
+$TG/venv/bin/python training/tacguide/train_opsd.py gc_OPSD --save-interval 1000   # 5000 steps from gc_A/20000
 grep "opsd report" <log>   # teacher_fm, student_fm, gap_demo, gap_rollout
 ```
 

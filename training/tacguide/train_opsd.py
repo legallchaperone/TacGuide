@@ -2,12 +2,15 @@
 
 From the repository root, on one GPU:
 
-    $TG/venv/bin/python training/tacguide/train_opsd.py gc_OPSD --steps 5000 --save-interval 1000
+    $TG/venv/bin/python training/tacguide/train_opsd.py gc_OPSD --save-interval 1000
     ... --resume                  # continue from the run's latest checkpoint
 
-The model starts from gc_A's final checkpoint (``--init-exp``, ``--init-step`` or
-``--init-dir`` choose another) and uses gc_A's config for everything else (data,
-optimiser, learning-rate schedule, statistics). See tacguide/opsd.py for the loss.
+The model starts from gc_A's latest checkpoint (20000 on the training machine;
+``--init-exp``, ``--init-step`` or ``--init-dir`` choose another) and uses gc_A's
+config for data, optimiser and statistics. The learning-rate schedule is replaced:
+gc_A's (5000 warm-up steps, then constant 5e-5) is a from-scratch schedule; this is a
+fine-tune, so it warms up for ``--warmup-steps`` and decays by cosine to ``--end-lr``
+over the run. See tacguide/opsd.py for the loss.
 Every ``--report-interval`` steps, and after the first (warm-up) update, the log gets a
 line ``opsd report step=<n> {...}`` with teacher-mode drift and the student-teacher gap.
 
@@ -50,7 +53,10 @@ def parse_args(argv=None):
     parser.add_argument("--report-interval", type=int, default=250)
     parser.add_argument("--gpus", dest="nproc", type=int, default=1)
     parser.add_argument("--num-workers", type=int, default=2)
-    parser.add_argument("--steps", type=int, help="number of training steps (default: gc_A's)")
+    parser.add_argument("--steps", type=int, default=5000, help="number of training steps")
+    parser.add_argument("--peak-lr", type=float, default=2.5e-5)
+    parser.add_argument("--warmup-steps", type=int, default=250)
+    parser.add_argument("--end-lr", type=float, default=2.5e-6, help="learning rate reached at the last step")
     parser.add_argument("--batch-size", type=int, help="override the batch size (tests only)")
     parser.add_argument("--save-interval", type=int, help="override the checkpoint interval")
     parser.add_argument("--keep-last", type=int, default=0, help="checkpoints to keep besides the final one; 0 keeps all")
@@ -98,24 +104,34 @@ def main(argv=None):
         num_workers=args.num_workers,
         wandb=args.wandb,
     )
-    overrides = {}
-    if args.steps is not None:
-        overrides["num_train_steps"] = args.steps
+    from openpi.training import optimizer as _optimizer
+
+    overrides = {
+        "num_train_steps": args.steps,
+        "lr_schedule": _optimizer.CosineDecaySchedule(
+            warmup_steps=args.warmup_steps, peak_lr=args.peak_lr, decay_steps=args.steps, decay_lr=args.end_lr
+        ),
+    }
     if args.batch_size is not None:
         overrides["batch_size"] = args.batch_size
     if args.save_interval is not None:
         overrides.update(save_interval=args.save_interval, keep_period=args.save_interval)
-    if overrides:
-        config = dataclasses.replace(config, **overrides)
+    config = dataclasses.replace(config, **overrides)
 
     teacher_config = configs.base_config(f"{experiment.task}_A", exp_name=args.init_exp)
-    init_dir = td.resolve_teacher_dir(
-        args.init_dir,
-        teacher_config,
-        allow_partial=args.allow_partial_teacher,
-        base_standin=args.base_standin,
-        step=args.init_step,
-    )
+    if args.init_dir or args.init_step is not None or args.base_standin:
+        init_dir = td.resolve_teacher_dir(
+            args.init_dir,
+            teacher_config,
+            allow_partial=args.allow_partial_teacher,
+            base_standin=args.base_standin,
+            step=args.init_step,
+        )
+    else:
+        # gc_A's config says 10000 steps, but A was trained on to 20000: take the latest.
+        init_dir = configs.latest_checkpoint(teacher_config.checkpoint_dir)
+        if init_dir is None:
+            raise FileNotFoundError(f"no checkpoint under {teacher_config.checkpoint_dir}; pass --init-dir")
     if args.base_standin:
         logger.warning("BASE STAND-IN: starting from the pi0.5 base weights; this run is only a plumbing test")
     else:
@@ -134,6 +150,7 @@ def main(argv=None):
                 missing, unexpected = safetensors.torch.load_model(
                     model, str(pathlib.Path(init_dir) / "model.safetensors"), strict=False
                 )
+                missing, unexpected = list(missing), list(unexpected)
                 if args.base_standin:
                     missing = [name for name in missing if "anytouch2_encoder" not in name]
                 if missing or unexpected:
@@ -187,6 +204,7 @@ def main(argv=None):
         "steps": config.num_train_steps,
         "batch_size": config.batch_size,
         "rollout_steps": args.rollout_steps,
+        "lr": {"peak": args.peak_lr, "warmup": args.warmup_steps, "end": args.end_lr},
         "base_standin": args.base_standin,
         "workers": world_size,
         "reports": reports,
