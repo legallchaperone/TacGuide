@@ -7,6 +7,21 @@ description: "在仿真机上闭环评测 TacGuide 策略（A、B、OPSD、Tacit
 
 用中文汇报，时间用美东。先读 `opsd` 分支的 `eval_tools/sim/README.md` 和 `training/tacguide/README.md`。机器用 ssh 别名（`cwx` 训练机、`autodl` 仿真机），地址、端口、密钥只放私有笔记，不进仓库（仓库是公开的）。
 
+
+## OPSD 和 TacitTouch（TT）别搞混
+
+| | OPSD（我们的方法） | TacitTouch `_TT`（baseline，arXiv 2611.28697） |
+| --- | --- | --- |
+| 学生架构 | OpenVTLA（和 A 同构），触觉 token 被 mask | π0.5（和 B 同构），根本没有触觉输入 |
+| 学生初始化 | A 的 checkpoint | `pi05_base_pytorch` |
+| loss | 只有速度匹配（学生自己的去噪轨迹上，对冻结的 A） | 速度匹配 + 0.01×action expert 18 层特征 MSE + 示范 FM |
+| 步数 | 5000（gc 上 1k 已够） | 20000 |
+| 代码 | `opsd.py`、`train_opsd.py` | `tacittouch.py`、`train_tacittouch.py` |
+| checkpoint | `outputs/training/openvtla/<task>/<task>_OPSD_frozen` | `outputs/training/pi05/<task>/<task>_TT` |
+| 服务 | `--strong <task>_OPSD --strong-exp <task>_OPSD_frozen` | `--strong <task>_TT` |
+| 客户端部署配置 | `deploy_<task>_vision_tactile`（服务端丢触觉） | `deploy_<task>_vision` |
+| 评测 tag | `<t>OPSDf<k>k` | `<t>TT<k>k` |
+
 ## 架构
 
 - **策略服务**在 cwx 上：`training/tacguide/serve_guided.py`，一个模型一个端口、一个 `tmux -L <名字>` 服务器。
