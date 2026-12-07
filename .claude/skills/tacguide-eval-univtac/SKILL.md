@@ -83,4 +83,4 @@ HF `cwx-umich/tacguide-eval-traces`（公开）。
 ## 参考数（TacitTouch 论文，UniVTAC 四任务平均）
 
 vision-only π0.5 61.5，SimpleTouch 教师 79.5，TacitTouch 学生 77.5。
-本机复现：lift_bottle 进行中（前 21 个种子 20 成功）。
+本机复现（带上面三处补丁）：TacitTouch lift_bottle 94/100（error 0，2026-12-08）。
