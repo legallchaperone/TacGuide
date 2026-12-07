@@ -1,5 +1,5 @@
 ---
-name: "tacguide-train-ab"
+name: "tacguide-train"
 description: "在 cwx 训练机上训练或续训 TacGuide 的 teacher A（π0.5+AnyTouch2 触觉）、基线 B（纯视觉 π0.5）以及由 A 蒸馏出的学生（OPSD、TacitTouch `_TT`），包括新任务的数据准备、用 gpu_queue 排队启动、看护、续训、收尾，以及 cwx 太挤时估算租卡成本。"
 ---
 
