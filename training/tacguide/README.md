@@ -10,6 +10,7 @@ Additions on top of the bundled OpenVTLA training code (`training/run.py`,
 | `gc_C` | distilled student, w = 1 | `tacguide/train_distill.py gc_C` |
 | `gc_D_w<w>` | extrapolated student | `tacguide/train_distill.py gc_D_w2` |
 | `gc_OPSD` | on-policy self-distilled OpenVTLA, served with touch masked | `tacguide/train_opsd.py gc_OPSD` |
+| `gc_TT` | TacitTouch baseline: vision-only pi0.5 distilled from gc_A | `tacguide/train_tacittouch.py gc_TT` |
 
 On the training machine run `source training/tacguide_env.sh` first and use
 `$TG/venv/bin/python` from the repository root.
@@ -84,6 +85,35 @@ $TG/venv/bin/python training/tacguide/serve_guided.py --strong gc_OPSD --step 10
 $TG/venv/bin/python training/tacguide/serve_guided.py --strong gc_A --mask-touch --port 8000   # step 0
 $TG/venv/bin/python training/tacguide/serve_guided.py --strong gc_OPSD --teacher-mode --port 8000
 ```
+
+## TacitTouch baseline (gc_TT)
+
+Port of TacitTouch (arXiv 2611.28697; reference code PIER-Lab/SimpleTouch
+`scripts/tacittouch/`, commit 212506b) onto our runtime (`tacguide/tacittouch.py`).
+Teacher: gc_A (latest checkpoint, i.e. 20000), frozen, with touch. Student: a separate
+vision-only pi0.5 with gc_B's config, initialised from the pi0.5 base weights (as gc_B),
+saved as an ordinary pi0.5 checkpoint under `outputs/training/pi05/<task>/<task>_TT`.
+
+Each step: one augmentation for both models; one query index q ~ U{0..9} per batch (per worker);
+the student's own 10-step Euler sampler (no gradient) gives x_q, t_q = 1 - q/10; then
+
+    loss = MSE(v_S(x_q), v_A(x_q))                                   velocity
+         + 0.01 * mean_l MSE(h_S^l, h_A^l)                           18 action-expert block
+                                                                     outputs, action tokens
+         + 1 * flow-matching loss on the demonstrations               separate pass
+
+Recipe: 20000 steps, batch 64, AdamW, 1000 warm-up steps to 5e-5, cosine to 5e-6.
+
+```bash
+$TG/venv/bin/python training/tacguide/train_tacittouch.py gc_TT --gpus 4 --save-interval 2000
+grep "tacittouch step=" <log>    # velocity, feature, demonstration, loss
+# plumbing / memory, base weights as teacher:
+... train_tacittouch.py gc_TT --exp-name tt_memtest --steps 20 --no-save --base-standin --log-interval 5
+# serve like gc_B (vision deploy config deploy_grasp_chip_vision)
+$TG/venv/bin/python training/tacguide/serve_guided.py --strong gc_TT --port 8000
+```
+
+For another task use `<task>_TT` (e.g. `rc_TT`); the teacher is `<task>_A`.
 
 ## Guided inference
 

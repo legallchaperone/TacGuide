@@ -9,6 +9,8 @@ training code, so a different registry for gc_A / gc_B only needs a change here.
   gc_D_w<w>   extrapolated student       outputs/training/pi05/gc/gc_D_w2, gc_D_w1.5, ...
   gc_OPSD     on-policy self-distilled   outputs/training/openvtla/gc/gc_OPSD
               OpenVTLA (initialised from gc_A; served with touch masked)
+  gc_TT       TacitTouch baseline        outputs/training/pi05/gc/gc_TT
+              (vision-only pi0.5 from the base weights, distilled from gc_A)
 """
 
 from __future__ import annotations
@@ -30,15 +32,15 @@ import run  # noqa: E402
 
 WANDB_PROJECT = "TacGuide"
 BASE_MODELS = {"A": "openvtla", "B": "pi05"}
-_NAME = re.compile(r"^(?P<task>[a-z0-9_]+?)_(?P<kind>A|B|C|OPSD|D_w(?P<w>\d+(?:\.\d+)?))$")
+_NAME = re.compile(r"^(?P<task>[a-z0-9_]+?)_(?P<kind>A|B|C|OPSD|TT|D_w(?P<w>\d+(?:\.\d+)?))$")
 
 
 @dataclasses.dataclass(frozen=True)
 class Experiment:
     name: str
     task: str
-    kind: str  # "A", "B", "C", "D" or "OPSD"
-    w: float | None  # None for A, B and OPSD
+    kind: str  # "A", "B", "C", "D", "OPSD" or "TT"
+    w: float | None  # None for A, B, OPSD and TT
 
     @property
     def is_student(self) -> bool:
@@ -50,11 +52,21 @@ class Experiment:
         """An OpenVTLA run that is its own teacher (see tacguide/opsd.py)."""
         return self.kind == "OPSD"
 
+    @property
+    def is_tacittouch(self) -> bool:
+        """TacitTouch baseline: a vision-only pi0.5 distilled from A (see tacguide/tacittouch.py)."""
+        return self.kind == "TT"
+
+    @property
+    def is_vision_student(self) -> bool:
+        """Any vision-only pi0.5 trained from teachers (C, D, TT): gc_B's config and serving path."""
+        return self.is_student or self.is_tacittouch
+
 
 def parse_name(name: str) -> Experiment:
     match = _NAME.match(name)
     if not match:
-        raise ValueError(f"'{name}' is not an experiment name; expected gc_A, gc_B, gc_C, gc_OPSD or gc_D_w<number>")
+        raise ValueError(f"'{name}' is not an experiment name; expected gc_A, gc_B, gc_C, gc_OPSD, gc_TT or gc_D_w<number>")
     kind = match["kind"]
     if kind == "C":
         return Experiment(name, match["task"], "C", 1.0)
@@ -70,7 +82,7 @@ def base_config(name: str, *, exp_name: str | None = None, resume: bool = False,
     the experiment unless `exp_name` says otherwise.
     """
     experiment = parse_name(name)
-    if experiment.is_student or experiment.is_opsd:
+    if experiment.is_vision_student or experiment.is_opsd:
         raise ValueError(f"{name} is a distilled model; use student_config() or opsd_config()")
     args = argparse.Namespace(
         task=experiment.task,
@@ -91,7 +103,7 @@ def student_config(
     num_workers: int = 2,
     wandb: bool = False,
 ):
-    """Config for gc_C / gc_D_w*.
+    """Config for gc_C / gc_D_w* / gc_TT.
 
     A student is a vision-only pi0.5 run: it is gc_B's config under another run name
     (outputs/training/pi05/<task>/<name>), so steps, batch size, learning rate, initial
@@ -101,7 +113,7 @@ def student_config(
     clips; the student and teacher B only ever see the camera images picked out of it.
     """
     experiment = parse_name(name)
-    if not experiment.is_student:
+    if not experiment.is_vision_student:
         raise ValueError(f"{name} is not a distilled student")
     weak = base_config(f"{experiment.task}_B", exp_name=exp_name or name, num_workers=num_workers)
     strong = base_config(f"{experiment.task}_A", num_workers=num_workers)
@@ -151,7 +163,7 @@ def run_location(name: str, exp_name: str | None = None) -> tuple[str, str, str]
     if experiment.is_opsd:
         model = BASE_MODELS["A"]
     else:
-        model = BASE_MODELS["B" if experiment.is_student else experiment.kind]
+        model = BASE_MODELS["B" if experiment.is_vision_student else experiment.kind]
     return experiment.task, model, exp_name or name
 
 
