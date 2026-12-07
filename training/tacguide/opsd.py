@@ -15,9 +15,12 @@ Each training step, on a batch of demonstration observations:
      the same point, same pixels and same prompt. No gradient flows through the
      teacher side.
 
-This is "pure" OPSD: the loss has no demonstration term and no feature term. Nothing
-anchors teacher mode, which is shared with the student, so ``report`` measures how far
-teacher mode drifts (its own flow-matching loss on the demonstrations).
+The loss has no demonstration term and no feature term. By default the teacher is a
+frozen copy of the starting checkpoint (gc_A), attached with ``attach_frozen_teacher``.
+With a self-teacher (the shared, trained weights) nothing anchors teacher mode, and on
+gc_OPSD (2026-12-04) both modes collapsed together: teacher_fm went from 7e-4 to >10
+within 1500 steps while the student-teacher gap stayed small. ``report`` measures the
+drift of both modes (their flow-matching loss on the demonstrations).
 
 The tactile encoder only ever feeds teacher mode, so it would receive all-zero
 gradients; ``freeze_touch_encoder`` freezes it so weight decay cannot move it either.
@@ -178,11 +181,29 @@ class OPSDModel(PI0Pytorch):
         teacher = _v.full_view(processed, keys)
         return teacher, mask_touch_inputs(teacher, tactile_keys(self))
 
-    def teacher_velocity(self, inputs, x_t, time):
-        """Teacher-mode velocity: the current shared weights with touch, no gradient.
+    def attach_frozen_teacher(self, teacher: PI0Pytorch) -> "OPSDModel":
+        """Use a frozen model (with touch) as the teacher instead of the shared weights.
 
-        The single place that defines the teacher; a frozen copy of A would plug in here.
+        Kept in __dict__ so it is neither a submodule, an optimiser parameter nor saved.
         """
+        from .distill import freeze
+
+        self.__dict__["_opsd_teacher"] = freeze(teacher)
+        return self
+
+    @property
+    def frozen_teacher(self):
+        return self.__dict__.get("_opsd_teacher")
+
+    def teacher_velocity(self, inputs, x_t, time):
+        """Teacher velocity with touch, no gradient: the frozen teacher if attached,
+        otherwise the current shared weights (self-teacher)."""
+        teacher = self.frozen_teacher
+        if teacher is not None:
+            device = next(teacher.parameters()).device
+            with torch.no_grad():
+                v = _v.predict_velocity(teacher, inputs.to(device), x_t.to(device), time.to(device))
+            return v.to(x_t.device).detach()
         with torch.no_grad(), _eval_mode(self):
             return _v.predict_velocity(self, inputs, x_t, time).detach()
 
@@ -242,7 +263,21 @@ class OPSDModel(PI0Pytorch):
                 )
                 for x, t in zip(points[:-1], times[:-1], strict=True)
             ]
+        extra = {}
+        if self.frozen_teacher is not None:
+            extra["gap_frozen_rollout"] = float(
+                torch.stack(
+                    [
+                        F.mse_loss(
+                            _v.predict_velocity(self, student_inputs, x, t.expand(x.shape[0])),
+                            self.teacher_velocity(teacher_inputs, x, t.expand(x.shape[0])),
+                        )
+                        for x, t in zip(points[:-1], times[:-1], strict=True)
+                    ]
+                ).mean()
+            )
         return {
+            **extra,
             "teacher_fm": float(F.mse_loss(v_teacher, u_t)),
             "student_fm": float(F.mse_loss(v_student, u_t)),
             "gap_demo": float(F.mse_loss(v_student, v_teacher)),

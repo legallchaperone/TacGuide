@@ -61,6 +61,8 @@ def parse_args(argv=None):
     parser.add_argument("--save-interval", type=int, help="override the checkpoint interval")
     parser.add_argument("--keep-last", type=int, default=0, help="checkpoints to keep besides the final one; 0 keeps all")
     parser.add_argument("--no-save", action="store_true", help="do not write checkpoints (tests only)")
+    parser.add_argument("--self-teacher", action="store_true",
+                        help="use the shared trained weights as teacher (collapses; default is a frozen copy of the start checkpoint)")
     parser.add_argument("--wandb", action="store_true")
     parser.add_argument("--summary", help="write a JSON summary (reports, peak memory) to this path")
     return parser.parse_args(argv)
@@ -93,6 +95,7 @@ def main(argv=None):
     import train_pytorch
 
     from tacguide.opsd import OPSDModel, freeze_touch_encoder
+    import tacguide.distill  # noqa: F401  (imported before PI0Pytorch is patched)
 
     train_pytorch.init_logging()
 
@@ -139,8 +142,11 @@ def main(argv=None):
     # The trainer must not load weights itself: they are loaded below, one worker at a time.
     config = dataclasses.replace(config, pytorch_weight_path=None)
 
+    from tacguide import velocity as _v
+
     models = []
     reports = []
+    teacher_hash = {}
 
     def make_model(model_config):
         with td.load_lock():
@@ -156,6 +162,19 @@ def main(argv=None):
                 if missing or unexpected:
                     raise RuntimeError(f"{init_dir} does not match: missing={missing[:10]}, unexpected={unexpected[:10]}")
         model.configure_opsd(rollout_steps=args.rollout_steps)
+        if not args.self_teacher:
+            device = torch.device(f"cuda:{rank}") if torch.cuda.is_available() else torch.device("cpu")
+            with td.load_lock():
+                logger.info("worker %d: loading frozen teacher from %s", rank, init_dir)
+                # train_loop runs with pi0_pytorch.PI0Pytorch patched to make_model: restore the
+                # real class while the teacher is built.
+                patched, pi0_pytorch.PI0Pytorch = pi0_pytorch.PI0Pytorch, original_class
+                try:
+                    teacher = td.load_teacher(teacher_config, init_dir, device, base_standin=args.base_standin)
+                finally:
+                    pi0_pytorch.PI0Pytorch = patched
+            model.attach_frozen_teacher(teacher)
+            teacher_hash.setdefault("start", _v.parameter_hash(teacher))
         logger.info("frozen touch-only modules: %s", freeze_touch_encoder(model))
         models.append(model)
         return model
@@ -175,6 +194,9 @@ def main(argv=None):
         # near-zero learning rate. The report reuses the first training batch.
         if global_step == 1 or global_step % args.report_interval == 0 or global_step == cfg.num_train_steps:
             log_report(global_step)
+            teacher = models[-1].frozen_teacher if models else None
+            if teacher is not None and _v.parameter_hash(teacher) != teacher_hash["start"]:
+                raise RuntimeError("frozen OPSD teacher changed during training")
         saving = (global_step % cfg.save_interval == 0 and global_step > 0) or global_step == cfg.num_train_steps
         if not args.no_save:
             original_save(model, optimizer, global_step, cfg, is_main, data_config)
