@@ -15,7 +15,6 @@ description: 在 autodl 4090 上用 SimpleTouch 官方评测器在 UniVTAC 仿�
   SimpleTouch 教师（含 insert_hole、pull_out_key），`tacittouch/` 下只有 4 个学生（lift_bottle、lift_can、
   put_bottle_in_shelf、insert_tube），**没有 insert_hole 学生**。
 - **我们自己的方法（自建 policy server + UniVTAC 客户端插件，Simon 常用这条）**：TODO（Simon 之后补）。
-  注意我们现有 ckpt 都是 OpenViTac grasp_chip 上训的，评 UniVTAC 任务前要先用 UniVTAC 数据训。
 
 UniVTAC 评测用 SimpleTouch 仓库（PIER-Lab/SimpleTouch = ccyydd/SimpleTouch，commit `212506b`）的评测器，
 仿真环境和 OpenViTac 那套是**两套**，不要混用。
