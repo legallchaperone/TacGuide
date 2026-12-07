@@ -296,6 +296,35 @@ class OPSDModel(PI0Pytorch):
         }
 
 
+class MaskedTouchFineTune(OPSDModel):
+    """<task>_AmaskFT: the OPSD student's inputs (touch zeroed and masked, as in
+    ``OPSDModel.views``) trained with the ordinary demonstration flow-matching loss.
+
+    No teacher, no rollout. A control: does plain fine-tuning without touch explain OPSD?
+    ``forward`` is ``PI0Pytorch.forward`` (train-mode preprocessing, Beta time, same
+    noise convention) except that the tactile inputs are masked after preprocessing.
+    """
+
+    def attach_frozen_teacher(self, teacher):
+        raise RuntimeError("AmaskFT has no teacher")
+
+    def forward(self, observation, actions, noise=None, time=None, rollout_index=None):
+        """Per-element loss ``[batch, horizon, action_dim]``, as ``PI0Pytorch.forward``."""
+        state = self.__dict__.get("_opsd")
+        if state is not None and state["report_batch"] is None:
+            state["report_batch"] = (observation, actions)
+        _, student_inputs = self.views(observation, train=True)
+        if noise is None:
+            noise = self.sample_noise(actions.shape, actions.device)
+        if time is None:
+            time = self.sample_time(actions.shape[0], actions.device)
+        time_expanded = time[:, None, None]
+        x_t = time_expanded * noise + (1 - time_expanded) * actions
+        u_t = noise - actions
+        v_t = _v.predict_velocity(self, student_inputs, x_t, time)
+        return F.mse_loss(u_t, v_t, reduction="none")
+
+
 class _MaskedTouchSampler:
     """Replaces ``Policy._sample_actions``: the same sampler with touch masked."""
 

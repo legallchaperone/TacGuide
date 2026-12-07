@@ -14,6 +14,13 @@ latest checkpoint (--teacher-step / --teacher-dir choose another). See tacguide/
 
 Several cards: --gpus 4 (as in train_distill.py; each worker keeps its own frozen teacher).
 
+The OPSD controls <task>_OPSDfromB and <task>_BB (e.g. gc_OPSDfromB, gc_BB) run through
+this script too, with different defaults: the student is initialised from <task>_B's
+latest checkpoint (--init-exp / --init-step / --init-dir choose another), the teacher is
+<task>_A (OPSDfromB) or <task>_B (BB), the loss is the velocity term only (feature and
+demonstration weights 0, enforced), and steps / learning-rate schedule are the OPSD run's
+(configs.OPSD_RECIPE: 5000 steps, 250 warm-up steps to 2.5e-5, cosine to 2.5e-6).
+
 Plumbing / memory test without A, on base weights:
 
     ... gc_TT --exp-name tt_memtest --steps 20 --no-save --base-standin --log-interval 5
@@ -38,23 +45,29 @@ logger = logging.getLogger("tacguide")
 
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("name", help="<task>_TT, e.g. gc_TT")
+    parser.add_argument("name", help="<task>_TT, <task>_OPSDfromB or <task>_BB")
     parser.add_argument("--exp-name", help="run name; defaults to the experiment name")
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--overwrite", action="store_true")
-    parser.add_argument("--teacher-exp", help="run name of the teacher (default <task>_A)")
+    parser.add_argument("--teacher-exp", help="run name of the teacher (default <task>_A; <task>_B for _BB)")
     parser.add_argument("--teacher-step", type=int, help="checkpoint step of the teacher (default: its latest)")
     parser.add_argument("--teacher-dir", help="checkpoint directory of the teacher (contains model.safetensors)")
     parser.add_argument("--base-standin", action="store_true", help="use the pi0.5 base weights as teacher (tests only)")
-    parser.add_argument("--feature-weight", type=float, default=0.01)
-    parser.add_argument("--demonstration-weight", type=float, default=1.0)
+    parser.add_argument("--init-exp", help="OPSDfromB / BB: run name of the student's start checkpoint (default <task>_B)")
+    parser.add_argument("--init-step", type=int, help="OPSDfromB / BB: its step (default: its latest)")
+    parser.add_argument("--init-dir", help="OPSDfromB / BB: start checkpoint directory (contains model.safetensors)")
+    # Defaults below marked None depend on the experiment kind; see kind_defaults().
+    parser.add_argument("--feature-weight", type=float)
+    parser.add_argument("--demonstration-weight", type=float)
+    parser.add_argument("--query-sampling", choices=("per_batch", "per_sample"),
+                        help="one query index per batch (TT default) or per sample (OPSDfromB / BB default)")
     parser.add_argument("--rollout-steps", type=int, default=10, help="Euler steps of the student's sampler (serving uses 10)")
     parser.add_argument("--gpus", dest="nproc", type=int, default=1)
     parser.add_argument("--num-workers", type=int, default=2)
-    parser.add_argument("--steps", type=int, default=20000)
-    parser.add_argument("--peak-lr", type=float, default=5e-5)
-    parser.add_argument("--warmup-steps", type=int, default=1000)
-    parser.add_argument("--end-lr", type=float, default=5e-6, help="learning rate reached at the last step")
+    parser.add_argument("--steps", type=int)
+    parser.add_argument("--peak-lr", type=float)
+    parser.add_argument("--warmup-steps", type=int)
+    parser.add_argument("--end-lr", type=float, help="learning rate reached at the last step")
     parser.add_argument("--batch-size", type=int, help="override the batch size of 64 (tests only)")
     parser.add_argument("--save-interval", type=int, help="override the checkpoint interval")
     parser.add_argument("--log-interval", type=int, default=100, help="log the three loss terms every n steps")
@@ -62,7 +75,57 @@ def parse_args(argv=None):
     parser.add_argument("--no-save", action="store_true", help="do not write checkpoints (tests only)")
     parser.add_argument("--wandb", action="store_true", help="log to the TacGuide wandb project")
     parser.add_argument("--summary", help="write a JSON summary (teacher, hashes, peak memory) to this path")
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    from tacguide import configs
+
+    experiment = configs.parse_name(args.name)
+    defaults = kind_defaults(experiment)
+    for key, value in defaults.items():
+        if getattr(args, key) is None:
+            setattr(args, key, value)
+    if experiment.is_vision_opsd:
+        if args.feature_weight != 0 or args.demonstration_weight != 0:
+            parser.error(f"{args.name} uses the velocity loss only; feature and demonstration weights must be 0")
+    elif any(getattr(args, key) is not None for key in ("init_exp", "init_step", "init_dir")):
+        parser.error("--init-exp/--init-step/--init-dir only apply to <task>_OPSDfromB and <task>_BB")
+    return args
+
+
+TACITTOUCH_RECIPE = {
+    "steps": 20000, "peak_lr": 5e-5, "warmup_steps": 1000, "end_lr": 5e-6,
+    "feature_weight": 0.01, "demonstration_weight": 1.0,
+}
+
+
+def kind_defaults(experiment) -> dict:
+    """TT: the SimpleTouch recipe. OPSDfromB / BB: the OPSD run's recipe, velocity only."""
+    from tacguide import configs
+
+    if experiment.is_vision_opsd:
+        return {**configs.OPSD_RECIPE, "feature_weight": 0.0, "demonstration_weight": 0.0, "query_sampling": "per_sample"}
+    return {**TACITTOUCH_RECIPE, "query_sampling": "per_batch"}
+
+
+def resolve_init(args, experiment):
+    """Start checkpoint of an OPSDfromB / BB student: <task>_B's latest (gc_B was trained on
+    to 20000, beyond its config's final step), or the one --init-* names."""
+    from tacguide import configs
+    from tacguide import train_distill as td
+
+    init_config = configs.base_config(f"{experiment.task}_B", exp_name=args.init_exp)
+    if args.init_dir or args.init_step is not None:
+        return td.resolve_teacher_dir(args.init_dir, init_config, allow_partial=True, base_standin=False, step=args.init_step)
+    latest = configs.latest_checkpoint(init_config.checkpoint_dir)
+    if latest is None:
+        raise FileNotFoundError(f"no checkpoint under {init_config.checkpoint_dir}; pass --init-dir")
+    return latest
+
+
+def load_student_weights(student, weight_dir) -> None:
+    """Load model.safetensors from 'weight_dir' into the student, every key, strictly."""
+    import safetensors.torch
+
+    safetensors.torch.load_model(student, os.path.join(str(weight_dir), "model.safetensors"), strict=True)
 
 
 def resolve_teacher(args, teacher_config):
@@ -90,8 +153,8 @@ def main(argv=None):
     from tacguide import train_distill as td
 
     experiment = configs.parse_name(args.name)
-    if not experiment.is_tacittouch:
-        raise SystemExit(f"{args.name} is not a TacitTouch experiment (expected e.g. gc_TT)")
+    if not (experiment.is_tacittouch or experiment.is_vision_opsd):
+        raise SystemExit(f"{args.name} is not a TacitTouch experiment (expected e.g. gc_TT, gc_OPSDfromB or gc_BB)")
 
     world_size = int(os.environ.get("WORLD_SIZE", "1"))
     rank = int(os.environ.get("LOCAL_RANK", os.environ.get("RANK", "0")))
@@ -100,7 +163,6 @@ def main(argv=None):
         command[command.index(str(pathlib.Path(td.__file__).resolve()))] = str(pathlib.Path(__file__).resolve())
         os.execv(command[0], command)
 
-    import safetensors.torch
     import torch
 
     import openpi.models_pytorch.pi0_pytorch as pi0_pytorch
@@ -132,14 +194,21 @@ def main(argv=None):
         overrides.update(save_interval=args.save_interval, keep_period=args.save_interval)
     config = dataclasses.replace(config, **overrides)
 
-    teacher_config = configs.base_config(f"{experiment.task}_A", exp_name=args.teacher_exp)
+    teacher_kind = configs.VISION_OPSD_TEACHERS.get(experiment.kind, "A")
+    teacher_config = configs.base_config(f"{experiment.task}_{teacher_kind}", exp_name=args.teacher_exp)
     teacher_dir = resolve_teacher(args, teacher_config)
+    # The student's initial weights are loaded below, one worker at a time: gc_B's start
+    # (the pi0.5 base) for TT, <task>_B's checkpoint for OPSDfromB / BB.
+    base_weight_path = config.pytorch_weight_path
+    if experiment.is_vision_opsd and not args.base_standin:
+        base_weight_path = str(resolve_init(args, experiment))
     if args.base_standin:
         logger.warning("BASE STAND-IN: the teacher is the pi0.5 base weights; this run is only a plumbing test")
     else:
-        td.check_norm_stats(config, [("A", teacher_config, teacher_dir)])
-    # The student's initial weights (gc_B's: the pi0.5 base) are loaded below, one worker at a time.
-    base_weight_path = config.pytorch_weight_path
+        checks = [(teacher_kind, teacher_config, teacher_dir)]
+        if experiment.is_vision_opsd:
+            checks.append(("B (student init)", configs.base_config(f"{experiment.task}_B"), base_weight_path))
+        td.check_norm_stats(config, checks)
     config = dataclasses.replace(config, pytorch_weight_path=None)
 
     device = torch.device(f"cuda:{rank if world_size > 1 else 0}" if torch.cuda.is_available() else "cpu")
@@ -157,12 +226,13 @@ def main(argv=None):
             student = TacitTouchStudent(model_config)
             if not args.resume and base_weight_path is not None:
                 logger.info("worker %d: initialising the student from %s", rank, base_weight_path)
-                safetensors.torch.load_model(student, os.path.join(base_weight_path, "model.safetensors"), strict=True)
+                load_student_weights(student, base_weight_path)
         student.attach_teacher(
             teacher,
             feature_weight=args.feature_weight,
             demonstration_weight=args.demonstration_weight,
             rollout_steps=args.rollout_steps,
+            query_sampling=args.query_sampling,
         )
         students.append(student)
         return student
@@ -214,6 +284,7 @@ def main(argv=None):
         "batch_size": config.batch_size,
         "weights": {"velocity": 1.0, "feature": args.feature_weight, "demonstration": args.demonstration_weight},
         "rollout_steps": args.rollout_steps,
+        "query_sampling": args.query_sampling,
         "lr": {"peak": args.peak_lr, "warmup": args.warmup_steps, "end": args.end_lr},
         "base_standin": args.base_standin,
         "workers": world_size,

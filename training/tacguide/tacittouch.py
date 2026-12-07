@@ -6,9 +6,11 @@ training.py (commit 212506b) onto the openpi_runtime PI0Pytorch. Each step, on a
 of demonstrations:
 
   1. One preprocessing call (one set of augmentations) feeds teacher and student.
-  2. One query index q ~ U{0, ..., K-1} is drawn per batch (per worker under DDP;
+  2. (query_sampling="per_batch", the default and SimpleTouch's) One query index q ~ U{0, ..., K-1} is drawn per batch (per worker under DDP;
      SimpleTouch broadcasts one index to all FSDP ranks; K = 10, the serving sampler). The student runs its own Euler sampler from fresh noise, without
      gradient, and (x_q, t_q = 1 - q/K) is the point it reaches after q steps.
+     query_sampling="per_sample" (the OPSD controls OPSDfromB / BB) instead draws q_i per
+     sample, runs the full detached rollout and gathers each sample's x_{q_i}, as opsd.py.
   3. velocity loss: MSE(v_student(x_q, t_q), v_teacher(x_q, t_q)); the teacher sees
      touch, the student does not; no gradient through the teacher or the trajectory.
   4. feature loss: per action-expert layer, MSE between the raw block outputs (before the
@@ -41,6 +43,7 @@ logger = logging.getLogger("tacguide")
 
 FEATURE_LOSS_WEIGHT = 0.01
 DEMONSTRATION_LOSS_WEIGHT = 1.0
+QUERY_SAMPLING = ("per_batch", "per_sample")
 
 
 def action_expert(model):
@@ -109,7 +112,10 @@ class TacitTouchStudent(PI0Pytorch):
         feature_weight: float = FEATURE_LOSS_WEIGHT,
         demonstration_weight: float = DEMONSTRATION_LOSS_WEIGHT,
         rollout_steps: int = DEFAULT_ROLLOUT_STEPS,
+        query_sampling: str = "per_batch",
     ) -> "TacitTouchStudent":
+        """'query_sampling': "per_batch" (SimpleTouch: one q for the whole batch, rollout
+        stopped at q) or "per_sample" (as opsd.py: full detached rollout, q_i per sample)."""
         if teacher is self:
             raise ValueError("TacitTouch needs a separate teacher")
         if tactile_keys(self):
@@ -126,6 +132,8 @@ class TacitTouchStudent(PI0Pytorch):
         for name, value in (("feature_weight", feature_weight), ("demonstration_weight", demonstration_weight)):
             if not float(value) >= 0:
                 raise ValueError(f"{name} must be nonnegative")
+        if query_sampling not in QUERY_SAMPLING:
+            raise ValueError(f"query_sampling must be one of {QUERY_SAMPLING}")
         if int(rollout_steps) < 1:
             raise ValueError("rollout_steps must be positive")
         # Plain dict in __dict__: nn.Module.__setattr__ would register the teacher.
@@ -134,6 +142,7 @@ class TacitTouchStudent(PI0Pytorch):
             "feature_weight": float(feature_weight),
             "demonstration_weight": float(demonstration_weight),
             "rollout_steps": int(rollout_steps),
+            "query_sampling": query_sampling,
             "last": {},
         }
         return self
@@ -172,11 +181,34 @@ class TacitTouchStudent(PI0Pytorch):
     def distillation_losses(self, observation, actions, *, noise=None, query_index=None):
         """(velocity loss, feature loss) at one point of the student's detached trajectory."""
         state = self._state
-        teacher, steps = state["teacher"], state["rollout_steps"]
+        teacher = state["teacher"]
         collect = state["feature_weight"] > 0
         teacher_inputs, student_inputs = self.views(observation, train=self.training)
         if noise is None:
             noise = self.sample_noise(actions.shape, actions.device)
+        if state["query_sampling"] == "per_sample":
+            x_q, t_q = self.per_sample_query_points(student_inputs, noise, query_index)
+        else:
+            x_q, t_q = self.per_batch_query_point(student_inputs, noise, query_index)
+        return self._losses_at(teacher, teacher_inputs, student_inputs, x_q, t_q, collect)
+
+    def per_sample_query_points(self, student_inputs, noise, query_index=None):
+        """As OPSDModel.forward: the full detached rollout, then each sample's own (x_{q_i}, t_{q_i})."""
+        steps = self._state["rollout_steps"]
+        bsize = noise.shape[0]
+        if query_index is None:
+            query_index = torch.randint(0, steps, (bsize,), device=noise.device)
+        query_index = torch.as_tensor(query_index, device=noise.device).long().expand(bsize)
+        if bool(((query_index < 0) | (query_index >= steps)).any()):
+            raise ValueError(f"query_index must be in [0, {steps})")
+        points, times = euler_trajectory(self, student_inputs, noise, steps)
+        x_q = torch.stack(points[:steps])[query_index, torch.arange(bsize, device=noise.device)].detach()
+        t_q = torch.stack(times[:steps])[query_index]
+        return x_q, t_q
+
+    def per_batch_query_point(self, student_inputs, noise, query_index=None):
+        """SimpleTouch: one q for the batch, the rollout stopped once x_q is reached."""
+        steps = self._state["rollout_steps"]
         if query_index is None:
             query_index = int(torch.randint(steps, ()).item())
         query_index = int(query_index)
@@ -189,7 +221,9 @@ class TacitTouchStudent(PI0Pytorch):
             x_q, t_q = points[query_index].detach(), times[query_index].expand(bsize)
         else:
             x_q, t_q = noise.detach(), torch.ones(bsize, dtype=torch.float32, device=noise.device)
+        return x_q, t_q
 
+    def _losses_at(self, teacher, teacher_inputs, student_inputs, x_q, t_q, collect):
         device = next(teacher.parameters()).device
         with torch.no_grad():
             v_teacher, f_teacher = velocity_and_features(

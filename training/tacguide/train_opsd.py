@@ -16,6 +16,10 @@ line ``opsd report step=<n> {...}`` with teacher-mode drift and the student-teac
 
 Several cards: ``--gpus 4`` (as in train_distill.py).
 
+The control <task>_AmaskFT (e.g. gc_AmaskFT) runs through this script too: same start
+checkpoint, touch masked as in the OPSD student, same steps and schedule, but the loss is
+the ordinary demonstration flow matching and there is no teacher (opsd.MaskedTouchFineTune).
+
 Plumbing test without A, on base weights:
 
     ... gc_OPSD --exp-name opsd_memtest --steps 20 --no-save --base-standin --report-interval 10
@@ -40,7 +44,10 @@ logger = logging.getLogger("tacguide")
 
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("name", help="gc_OPSD")
+    from tacguide import configs
+
+    recipe = configs.OPSD_RECIPE
+    parser.add_argument("name", help="<task>_OPSD or <task>_AmaskFT")
     parser.add_argument("--exp-name", help="run name; defaults to the experiment name")
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--overwrite", action="store_true")
@@ -53,10 +60,10 @@ def parse_args(argv=None):
     parser.add_argument("--report-interval", type=int, default=250)
     parser.add_argument("--gpus", dest="nproc", type=int, default=1)
     parser.add_argument("--num-workers", type=int, default=2)
-    parser.add_argument("--steps", type=int, default=5000, help="number of training steps")
-    parser.add_argument("--peak-lr", type=float, default=2.5e-5)
-    parser.add_argument("--warmup-steps", type=int, default=250)
-    parser.add_argument("--end-lr", type=float, default=2.5e-6, help="learning rate reached at the last step")
+    parser.add_argument("--steps", type=int, default=recipe["steps"], help="number of training steps")
+    parser.add_argument("--peak-lr", type=float, default=recipe["peak_lr"])
+    parser.add_argument("--warmup-steps", type=int, default=recipe["warmup_steps"])
+    parser.add_argument("--end-lr", type=float, default=recipe["end_lr"], help="learning rate reached at the last step")
     parser.add_argument("--batch-size", type=int, help="override the batch size (tests only)")
     parser.add_argument("--save-interval", type=int, help="override the checkpoint interval")
     parser.add_argument("--keep-last", type=int, default=0, help="checkpoints to keep besides the final one; 0 keeps all")
@@ -76,8 +83,11 @@ def main(argv=None):
     from tacguide import configs
 
     experiment = configs.parse_name(args.name)
-    if not experiment.is_opsd:
-        raise SystemExit(f"{args.name} is not an OPSD experiment (expected e.g. gc_OPSD)")
+    if not experiment.is_masked_openvtla:
+        raise SystemExit(f"{args.name} is not an OPSD experiment (expected e.g. gc_OPSD or gc_AmaskFT)")
+    masked_finetune = experiment.is_masked_finetune
+    if masked_finetune and args.self_teacher:
+        raise SystemExit("--self-teacher does not apply to AmaskFT (it has no teacher)")
 
     world_size = int(os.environ.get("WORLD_SIZE", "1"))
     rank = int(os.environ.get("LOCAL_RANK", os.environ.get("RANK", "0")))
@@ -94,7 +104,7 @@ def main(argv=None):
     import openpi.models_pytorch.pi0_pytorch as pi0_pytorch
     import train_pytorch
 
-    from tacguide.opsd import OPSDModel, freeze_touch_encoder
+    from tacguide.opsd import MaskedTouchFineTune, OPSDModel, freeze_touch_encoder
     import tacguide.distill  # noqa: F401  (imported before PI0Pytorch is patched)
 
     train_pytorch.init_logging()
@@ -150,7 +160,7 @@ def main(argv=None):
 
     def make_model(model_config):
         with td.load_lock():
-            model = OPSDModel(model_config)
+            model = (MaskedTouchFineTune if masked_finetune else OPSDModel)(model_config)
             if not args.resume:
                 logger.info("worker %d: initialising from %s", rank, init_dir)
                 missing, unexpected = safetensors.torch.load_model(
@@ -162,7 +172,7 @@ def main(argv=None):
                 if missing or unexpected:
                     raise RuntimeError(f"{init_dir} does not match: missing={missing[:10]}, unexpected={unexpected[:10]}")
         model.configure_opsd(rollout_steps=args.rollout_steps)
-        if not args.self_teacher:
+        if not args.self_teacher and not masked_finetune:
             device = torch.device(f"cuda:{rank}") if torch.cuda.is_available() else torch.device("cpu")
             with td.load_lock():
                 logger.info("worker %d: loading frozen teacher from %s", rank, init_dir)

@@ -59,7 +59,7 @@ def parse_args(argv=None):
         parser.error("--weak and --w go together")
     from tacguide import configs
 
-    if configs.parse_name(args.strong).is_opsd and not args.teacher_mode:
+    if configs.parse_name(args.strong).is_masked_openvtla and not args.teacher_mode:
         args.mask_touch = True
     if args.mask_touch and args.weak is not None:
         parser.error("--mask-touch serves a single model; drop --weak")

@@ -11,6 +11,17 @@ training code, so a different registry for gc_A / gc_B only needs a change here.
               OpenVTLA (initialised from gc_A; served with touch masked)
   gc_TT       TacitTouch baseline        outputs/training/pi05/gc/gc_TT
               (vision-only pi0.5 from the base weights, distilled from gc_A)
+
+Controls for OPSD (any task: <task>_A / <task>_B supply teacher and initial weights):
+
+  <task>_AmaskFT    OpenVTLA from <task>_A, touch masked as in OPSD, plain demonstration
+                    flow matching, no teacher        outputs/training/openvtla/<task>/...
+  <task>_OPSDfromB  vision-only pi0.5 from <task>_B, OPSD loss against frozen <task>_A
+                                                     outputs/training/pi05/<task>/...
+  <task>_BB         vision-only pi0.5 from <task>_B, OPSD loss against frozen <task>_B
+                                                     outputs/training/pi05/<task>/...
+
+All three use OPSD_RECIPE (the gc_OPSD run's steps and learning-rate schedule).
 """
 
 from __future__ import annotations
@@ -32,14 +43,23 @@ import run  # noqa: E402
 
 WANDB_PROJECT = "TacGuide"
 BASE_MODELS = {"A": "openvtla", "B": "pi05"}
-_NAME = re.compile(r"^(?P<task>[a-z0-9_]+?)_(?P<kind>A|B|C|OPSD|TT|D_w(?P<w>\d+(?:\.\d+)?))$")
+_NAME = re.compile(
+    r"^(?P<task>[a-z0-9_]+?)_(?P<kind>AmaskFT|OPSDfromB|BB|A|B|C|OPSD|TT|D_w(?P<w>\d+(?:\.\d+)?))$"
+)
+
+# Steps and learning-rate schedule of the gc_OPSD run (train_opsd.py defaults); the OPSD
+# controls (AmaskFT, OPSDfromB, BB) use the same. Batch size is the base config's (64).
+OPSD_RECIPE = {"steps": 5000, "peak_lr": 2.5e-5, "warmup_steps": 250, "end_lr": 2.5e-6}
+# Kinds trained on the OPSD recipe by train_tacittouch.py: vision-only pi0.5 initialised
+# from <task>_B, velocity loss only; value = the teacher's kind.
+VISION_OPSD_TEACHERS = {"OPSDfromB": "A", "BB": "B"}
 
 
 @dataclasses.dataclass(frozen=True)
 class Experiment:
     name: str
     task: str
-    kind: str  # "A", "B", "C", "D", "OPSD" or "TT"
+    kind: str  # "A", "B", "C", "D", "OPSD", "TT", "AmaskFT", "OPSDfromB" or "BB"
     w: float | None  # None for A, B, OPSD and TT
 
     @property
@@ -58,15 +78,30 @@ class Experiment:
         return self.kind == "TT"
 
     @property
+    def is_masked_finetune(self) -> bool:
+        """<task>_AmaskFT: <task>_A fine-tuned on demonstrations with touch masked (no teacher)."""
+        return self.kind == "AmaskFT"
+
+    @property
+    def is_masked_openvtla(self) -> bool:
+        """An OpenVTLA run started from A and served with touch masked (OPSD, AmaskFT)."""
+        return self.is_opsd or self.is_masked_finetune
+
+    @property
+    def is_vision_opsd(self) -> bool:
+        """OPSD controls with a vision-only pi0.5 student from <task>_B (OPSDfromB, BB)."""
+        return self.kind in VISION_OPSD_TEACHERS
+
+    @property
     def is_vision_student(self) -> bool:
-        """Any vision-only pi0.5 trained from teachers (C, D, TT): gc_B's config and serving path."""
-        return self.is_student or self.is_tacittouch
+        """Any vision-only pi0.5 trained from teachers (C, D, TT, OPSDfromB, BB): gc_B's config and serving path."""
+        return self.is_student or self.is_tacittouch or self.is_vision_opsd
 
 
 def parse_name(name: str) -> Experiment:
     match = _NAME.match(name)
     if not match:
-        raise ValueError(f"'{name}' is not an experiment name; expected gc_A, gc_B, gc_C, gc_OPSD, gc_TT or gc_D_w<number>")
+        raise ValueError(f"'{name}' is not an experiment name; expected gc_A, gc_B, gc_C, gc_OPSD, gc_TT, gc_AmaskFT, gc_OPSDfromB, gc_BB or gc_D_w<number>")
     kind = match["kind"]
     if kind == "C":
         return Experiment(name, match["task"], "C", 1.0)
@@ -82,7 +117,7 @@ def base_config(name: str, *, exp_name: str | None = None, resume: bool = False,
     the experiment unless `exp_name` says otherwise.
     """
     experiment = parse_name(name)
-    if experiment.is_vision_student or experiment.is_opsd:
+    if experiment.is_vision_student or experiment.is_masked_openvtla:
         raise ValueError(f"{name} is a distilled model; use student_config() or opsd_config()")
     args = argparse.Namespace(
         task=experiment.task,
@@ -103,7 +138,7 @@ def student_config(
     num_workers: int = 2,
     wandb: bool = False,
 ):
-    """Config for gc_C / gc_D_w* / gc_TT.
+    """Config for gc_C / gc_D_w* / gc_TT / gc_OPSDfromB / gc_BB.
 
     A student is a vision-only pi0.5 run: it is gc_B's config under another run name
     (outputs/training/pi05/<task>/<name>), so steps, batch size, learning rate, initial
@@ -116,6 +151,11 @@ def student_config(
     if not experiment.is_vision_student:
         raise ValueError(f"{name} is not a distilled student")
     weak = base_config(f"{experiment.task}_B", exp_name=exp_name or name, num_workers=num_workers)
+    if experiment.is_vision_opsd and VISION_OPSD_TEACHERS[experiment.kind] == "B":
+        # No tactile model anywhere (<task>_BB): B's own data pipeline, B's statistics.
+        return dataclasses.replace(
+            weak, project_name=WANDB_PROJECT, resume=resume, overwrite=overwrite, wandb_enabled=wandb
+        )
     strong = base_config(f"{experiment.task}_A", num_workers=num_workers)
     assets = strong.data.assets
     if assets.assets_dir is None:
@@ -140,13 +180,13 @@ def opsd_config(
     num_workers: int = 2,
     wandb: bool = False,
 ):
-    """Config for gc_OPSD: gc_A's config (model, data, optimiser, statistics) under another run name.
+    """Config for gc_OPSD and gc_AmaskFT: gc_A's config (model, data, optimiser, statistics) under another run name.
 
     Checkpoints are ordinary OpenVTLA checkpoints in outputs/training/openvtla/<task>/<name>.
     """
     experiment = parse_name(name)
-    if not experiment.is_opsd:
-        raise ValueError(f"{name} is not an OPSD experiment")
+    if not experiment.is_masked_openvtla:
+        raise ValueError(f"{name} is not an OPSD / AmaskFT experiment")
     config = base_config(f"{experiment.task}_A", exp_name=exp_name or name, num_workers=num_workers)
     return dataclasses.replace(
         config,
@@ -160,7 +200,7 @@ def opsd_config(
 def run_location(name: str, exp_name: str | None = None) -> tuple[str, str, str]:
     """(task, model, run name) under which an experiment's checkpoints live."""
     experiment = parse_name(name)
-    if experiment.is_opsd:
+    if experiment.is_masked_openvtla:
         model = BASE_MODELS["A"]
     else:
         model = BASE_MODELS["B" if experiment.is_vision_student else experiment.kind]

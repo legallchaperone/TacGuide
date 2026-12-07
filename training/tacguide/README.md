@@ -11,6 +11,7 @@ Additions on top of the bundled OpenVTLA training code (`training/run.py`,
 | `gc_D_w<w>` | extrapolated student | `tacguide/train_distill.py gc_D_w2` |
 | `gc_OPSD` | on-policy self-distilled OpenVTLA, served with touch masked | `tacguide/train_opsd.py gc_OPSD` |
 | `gc_TT` | TacitTouch baseline: vision-only pi0.5 distilled from gc_A | `tacguide/train_tacittouch.py gc_TT` |
+| `gc_AmaskFT`, `gc_OPSDfromB`, `gc_BB` | OPSD controls (below) | `train_opsd.py` / `train_tacittouch.py` |
 
 On the training machine run `source training/tacguide_env.sh` first and use
 `$TG/venv/bin/python` from the repository root.
@@ -114,6 +115,28 @@ $TG/venv/bin/python training/tacguide/serve_guided.py --strong gc_TT --port 8000
 ```
 
 For another task use `<task>_TT` (e.g. `rc_TT`); the teacher is `<task>_A`.
+
+## OPSD controls (<task>_AmaskFT, <task>_OPSDfromB, <task>_BB)
+
+Generic kinds, like `_OPSD` and `_TT`: any task with `<task>_A` and `<task>_B`. All three
+use the gc_OPSD recipe (`configs.OPSD_RECIPE`: 5000 steps, batch 64, 250 warm-up steps
+to 2.5e-5, cosine to 2.5e-6) and the same save interval as the gc_OPSD run.
+
+| Kind | Student (init) | Teacher | Loss |
+| --- | --- | --- | --- |
+| `_AmaskFT` | OpenVTLA from `<task>_A` latest, touch masked as in OPSD | none | demonstration flow matching only |
+| `_OPSDfromB` | vision-only pi0.5 from `<task>_B` latest | frozen `<task>_A`, with touch | velocity on the student's own trajectory only |
+| `_BB` | vision-only pi0.5 from `<task>_B` latest | frozen `<task>_B` | velocity on the student's own trajectory only |
+
+`_OPSDfromB` / `_BB` reuse the TacitTouch code with feature and demonstration weights 0
+and one query index per sample, as OPSD (`--query-sampling per_sample`; TT keeps one per batch). `_AmaskFT` is served with
+touch masked, like gc_OPSD; the other two are served like gc_B.
+
+```bash
+$TG/venv/bin/python training/tacguide/train_opsd.py gc_AmaskFT --save-interval 1000
+$TG/venv/bin/python training/tacguide/train_tacittouch.py gc_OPSDfromB --save-interval 1000
+$TG/venv/bin/python training/tacguide/train_tacittouch.py gc_BB --save-interval 1000
+```
 
 ## Guided inference
 
