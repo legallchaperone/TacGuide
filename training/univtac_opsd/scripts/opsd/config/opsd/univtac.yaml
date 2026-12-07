@@ -1,0 +1,32 @@
+# @package _global_
+# OPSD overlay. Apply after TacitTouch's: '+tacittouch=univtac' '+opsd=univtac'.
+# Schedule and length match TacGuide's gc OPSD run (training/tacguide/train_opsd.py):
+# 5000 steps, global batch 64, 250 warm-up steps to 2.5e-5, cosine to 2.5e-6.
+# SimpleTouch's openpi_cosine warms up from peak/(warmup+1) like openpi's
+# CosineDecaySchedule used there. AdamW betas, eps, weight decay and clipping are
+# SimpleTouch's defaults (0.9, 0.95, 1e-8, 1e-10, 1.0), which equal openpi's.
+
+runner:
+  logger:
+    project_name: OPSD
+    experiment_name: opsd_${data.task}
+  max_steps: 5000
+  save_interval: 1000
+
+actor:
+  global_batch_size: 64
+  optim:
+    lr: 2.5e-5
+    lr_warmup_steps: 250
+    lr_scheduler: openpi_cosine
+    total_training_steps: 5000
+    min_lr: 2.5e-6
+  model:
+    # The student starts from the teacher's own weights, tactile parts removed.
+    model_path: ${oc.env:OPSD_STUDENT_INIT,null}
+    tacittouch:
+      feature_loss_weight: 0.0
+      demonstration_loss_weight: 0.0
+    opsd:
+      query_mode: per_sample
+      student_init: ${..model_path}
