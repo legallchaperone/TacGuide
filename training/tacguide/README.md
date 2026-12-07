@@ -140,6 +140,36 @@ See the docstring for commands.
 Measured at batch 64 (100 steps, w = 2, both teachers): student card 43.4 GB peak
 allocated / 53.0 GB reserved, teacher card 22.9 GB / 31.4 GB.
 
+## Training FLOPs
+
+`flops.py` (standard library only) is the one way training compute is counted. Use it
+rather than estimating by hand, so numbers agree across write-ups.
+
+```bash
+python3 training/tacguide/flops.py                           # gc_A, gc_B, gc_OPSD_frozen
+python3 training/tacguide/flops.py gc_C=20000 gc_D_w2=20000  # other runs: name=steps
+python3 training/tacguide/flops.py --json
+$TG/venv/bin/python training/tacguide/flops.py --verify      # training machine
+```
+
+It counts matrix multiplications only, at 2 FLOPs per multiply-add, from the
+architecture constants at the top of the file. It reports two totals:
+
+- model FLOPs: a training pass counts as 3 forwards (forward plus backward);
+- with recompute: 4 forwards, adding the forward that gradient checkpointing redoes.
+
+The docstring gives the per-step formula of each run kind. Steps re-run after a crash
+are not counted.
+
+`--verify` checks every constant against the gc_A/gc_B checkpoint headers and the
+training configs. Re-run it after changing the model, inputs or batch size.
+
+| run | steps | total (model) | total (with recompute) |
+| --- | --- | --- | --- |
+| gc_A | 20000 | 1.47e19 | 1.96e19 |
+| gc_B | 20000 | 1.79e19 | 2.39e19 |
+| gc_OPSD_frozen | 5000 | 6.34e18 | 7.56e18 |
+
 ## Tests
 
 ```bash
