@@ -119,7 +119,13 @@ def _eager_attention(model):
 
 
 @torch.no_grad()
-def euler_trajectory(model, inputs: _v.ModelInputs, noise: torch.Tensor, num_steps: int = DEFAULT_ROLLOUT_STEPS):
+def euler_trajectory(
+    model,
+    inputs: _v.ModelInputs,
+    noise: torch.Tensor,
+    num_steps: int = DEFAULT_ROLLOUT_STEPS,
+    stop_after: int | None = None,
+):
     """``PI0Pytorch.sample_actions`` on already preprocessed inputs, keeping every point.
 
     Returns ``(points, times)`` with ``num_steps + 1`` entries each: ``points[k]`` is x
@@ -127,6 +133,9 @@ def euler_trajectory(model, inputs: _v.ModelInputs, noise: torch.Tensor, num_ste
     and ``times[k]`` the scalar time at which ``points[k]`` sits. The loop, time grid and
     float32 time accumulation are the runtime's, so ``points[-1]`` equals what
     ``sample_actions`` returns for the same inputs and noise.
+
+    ``stop_after=q`` stops once ``points[q]`` exists; the points returned are identical
+    to the first q + 1 of the full trajectory (same loop, same time accumulation).
     """
     bsize = noise.shape[0]
     device = noise.device
@@ -154,6 +163,8 @@ def euler_trajectory(model, inputs: _v.ModelInputs, noise: torch.Tensor, num_ste
             time += dt
             points.append(x_t)
             times.append(time.clone())
+            if stop_after is not None and len(points) > stop_after:
+                break
     return points, times
 
 

@@ -184,8 +184,8 @@ class TacitTouchStudent(PI0Pytorch):
             raise ValueError(f"query_index must be in [0, {steps})")
         bsize = noise.shape[0]
         if query_index:
-            # The runtime's own sampler loop (all K steps are run; only x_q is used).
-            points, times = euler_trajectory(self, student_inputs, noise, steps)
+            # The runtime's own sampler loop, stopped once x_q is reached.
+            points, times = euler_trajectory(self, student_inputs, noise, steps, stop_after=query_index)
             x_q, t_q = points[query_index].detach(), times[query_index].expand(bsize)
         else:
             x_q, t_q = noise.detach(), torch.ones(bsize, dtype=torch.float32, device=noise.device)

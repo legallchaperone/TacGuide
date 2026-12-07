@@ -161,3 +161,18 @@ def test_names_are_task_generic():
         assert configs.run_location(name) == (experiment.task, "pi05", name)
     with pytest.raises(ValueError):
         configs.base_config("gc_TT")
+
+
+def test_early_stop_trajectory_is_a_prefix(strong):
+    student = make_student(strong).eval()
+    observation, _, noise, _ = make_batch()
+    _, student_in = student.views(observation, train=False)
+    with torch.no_grad():
+        full, full_times = euler_trajectory(student, student_in, noise, 10)
+        for q in (1, 4, 9):
+            short, short_times = euler_trajectory(student, student_in, noise, 10, stop_after=q)
+            assert len(short) == q + 1
+            for a, b in zip(short, full[: q + 1], strict=True):
+                assert torch.equal(a, b)
+            for a, b in zip(short_times, full_times[: q + 1], strict=True):
+                assert torch.equal(a, b)
