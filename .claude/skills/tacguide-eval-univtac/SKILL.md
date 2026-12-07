@@ -1,9 +1,21 @@
 ---
 name: tacguide-eval-univtac
-description: 在 autodl 4090 上用 SimpleTouch 官方评测器在 UniVTAC 仿真里评测 π0.5 / SimpleTouch / TacitTouch checkpoint（lift_bottle、lift_can、put_bottle_in_shelf、insert_tube 等），包括环境状态、已知坑和本地补丁、下载 ckpt、启动、Monitor 看护、读结果、收尾。
+description: 在 autodl 4090 上用 SimpleTouch 官方评测器在 UniVTAC 仿真里评测 checkpoint（SimpleTouch / TacitTouch 官方 ckpt，或我们自己的方法），包括环境状态、已知坑和本地补丁、下载 ckpt、启动、Monitor 看护、读结果、收尾。
 ---
 
 # 在 UniVTAC 上评测（autodl）
+
+适用于任何要在 UniVTAC 任务上出成功率的 checkpoint。下面的公共部分（环境、补丁、看护、读结果）对所有模型都一样；
+"接入模型"一节分官方 bundle 和我们自己的方法两种。
+
+## 接入模型
+
+- **官方 SimpleTouch / TacitTouch bundle**（`actor/model_state_dict/full_weights.pt` + `config.yaml` + `norm_stats.json` + `_SUCCESS`）：
+  直接走下面的"评测一个任务"，`st_eval.sh` 用的就是这条路。HF `cyang203912/SimpleTouch`：根目录是 6 个任务的
+  SimpleTouch 教师（含 insert_hole、pull_out_key），`tacittouch/` 下只有 4 个学生（lift_bottle、lift_can、
+  put_bottle_in_shelf、insert_tube），**没有 insert_hole 学生**。
+- **我们自己的方法（自建 policy server + UniVTAC 客户端插件，Simon 常用这条）**：TODO（Simon 之后补）。
+  注意我们现有 ckpt 都是 OpenViTac grasp_chip 上训的，评 UniVTAC 任务前要先用 UniVTAC 数据训。
 
 UniVTAC 评测用 SimpleTouch 仓库（PIER-Lab/SimpleTouch = ccyydd/SimpleTouch，commit `212506b`）的评测器，
 仿真环境和 OpenViTac 那套是**两套**，不要混用。
@@ -37,7 +49,7 @@ HF `cwx-umich/tacguide-eval-traces`（公开）。
    TacEx 的 114 个 LFS 资产用 `git update-index --assume-unchanged` 绕过安装脚本的改动检查；
    pip 走清华，torch 2.5.1+cu124 从阿里云本地 wheel 装。
 
-## 评测一个任务
+## 评测一个任务（以官方 bundle 为例）
 
 1. **确认没有残留进程**（Isaac 进程常常 SIGTERM 杀不掉，占着评测锁，下一次会 `Errno 11 Resource temporarily unavailable`）：
    ```bash
