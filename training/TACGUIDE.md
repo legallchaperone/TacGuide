@@ -120,3 +120,30 @@ to absolute targets. The sim client executes the first 20 actions of each chunk.
 - `policy/openpi/tactile_history.py` and `deploy_policy.py`: tactile clips and the `reset`
   flag; enabled by `tactile_history_offsets` in `deploy_grasp_chip_vision_tactile.yml`.
 - `convert_official_lerobot.py`, `tacguide.sh`, `tacguide_env.sh`, `checks/`, two test files.
+
+## wandb
+
+`TG_WANDB=1 training/tacguide.sh train <run> <gpu>` logs loss, learning rate and checkpoint steps to
+the wandb project `TacGuide` (override with `WANDB_PROJECT`). State on 2026-11-25:
+
+- wandb 0.28.2 is installed in the shared env; the machine is not logged in (`wandb login` once).
+- The wandb API answers 403 to requests from the training machine (it answers normally elsewhere),
+  so online logging needs a forward through a machine that reaches it: keep a reverse SOCKS forward
+  open from that machine (`ssh -N -R 127.0.0.1:<port> <training machine>`) and start training with
+  `TG_WANDB=1 TG_WANDB_PROXY=socks5h://127.0.0.1:<port>`. Only that training process uses the proxy.
+- If the API cannot be reached when training starts, the run logs offline under
+  `/data2/cwx/TacGuide/wandb` and training continues; upload later with `wandb sync`.
+- A run resumed from a checkpoint that was created without wandb (or offline) starts a new wandb
+  run under the same name instead of failing on the missing `wandb_id.txt`.
+
+## Several cards for one run
+
+`training/tacguide.sh train <run> 2,3,4,5 [--resume]` uses the released DDP path (torchrun). The
+global batch stays 64 and is split across the cards, so the number of cards must divide 64 (2 or 4).
+Each rank is given only its own card. Measured on gc_A (2026-11-26): 2.2 s/step on four cards
+against 6.1 s/step on one. /data2 is a hard disk and the data workers memory-map the Hugging Face arrow cache of the dataset
+(`$TG/cache/hf/datasets/parquet/default-*/.../parquet-train-*.arrow`, about 10 GB per task), not the
+parquet files. After a restart that cache may have dropped out of memory; training then crawls at
+about 4 s/step until it is read back. Warm it before or right after starting:
+`find $TG/cache/hf/datasets/parquet -name "*.arrow" -print0 | xargs -0 -P 4 cat > /dev/null`.
+`training/watch_ab.sh` only knows single-card runs.

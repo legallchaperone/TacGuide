@@ -80,16 +80,24 @@ def init_wandb(config: _config.TrainConfig, *, resuming: bool, enabled: bool = T
     if not ckpt_dir.exists():
         raise FileNotFoundError(f"Checkpoint directory {ckpt_dir} does not exist.")
 
-    if resuming:
-        run_id = (ckpt_dir / "wandb_id.txt").read_text().strip()
-        wandb.init(id=run_id, resume="must", project=config.project_name)
-    else:
-        wandb.init(
-            name=config.exp_name,
-            config=dataclasses.asdict(config),
-            project=config.project_name,
-        )
-        (ckpt_dir / "wandb_id.txt").write_text(wandb.run.id)
+    id_file = ckpt_dir / "wandb_id.txt"
+    offline = os.environ.get("WANDB_MODE", "") == "offline"
+
+    def start(**extra):
+        # A run that was started without wandb (or logged offline) has no online run to resume:
+        # start a new wandb run under the same name instead of failing.
+        if resuming and id_file.exists() and not offline and not extra:
+            wandb.init(id=id_file.read_text().strip(), resume="must", project=config.project_name)
+        else:
+            wandb.init(name=config.exp_name, config=dataclasses.asdict(config), project=config.project_name, **extra)
+            if not offline and not extra:
+                id_file.write_text(wandb.run.id)
+
+    try:
+        start()
+    except Exception as exc:  # the wandb API is unreachable: keep training, log to disk, sync later
+        logging.warning(f"wandb online init failed ({exc}); logging offline instead")
+        start(mode="offline")
 
 
 def setup_ddp():
@@ -104,7 +112,9 @@ def setup_ddp():
             os.environ["TORCH_DISTRIBUTED_DEBUG"] = "INFO"
 
     local_rank = int(os.environ.get("LOCAL_RANK", os.environ.get("RANK", "0")))
-    device = torch.device(f"cuda:{local_rank}" if torch.cuda.is_available() else "cpu")
+    # When each rank is given only its own card (run.py narrows CUDA_VISIBLE_DEVICES), that card is cuda:0.
+    device_index = local_rank if torch.cuda.device_count() > local_rank else 0
+    device = torch.device(f"cuda:{device_index}" if torch.cuda.is_available() else "cpu")
     if torch.cuda.is_available():
         torch.cuda.set_device(device)
     return use_ddp, local_rank, device
@@ -236,7 +246,9 @@ def load_checkpoint(model, optimizer, checkpoint_dir, device):
         optimizer_path = ckpt_dir / "optimizer.pt"
 
         if optimizer_path.exists():
-            optimizer_state_dict = torch.load(optimizer_path, map_location=device, weights_only=False)
+            # Load to CPU first; Optimizer.load_state_dict moves each tensor to the device of its parameter.
+            # Loading the 13 GB file straight onto the card failed with a CUDA illegal-memory-access under DDP.
+            optimizer_state_dict = torch.load(optimizer_path, map_location="cpu", weights_only=False)
             logging.info("Loaded optimizer state from pt format")
         else:
             raise FileNotFoundError(f"No optimizer checkpoint found at {ckpt_dir}")
