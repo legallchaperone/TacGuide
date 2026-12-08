@@ -83,5 +83,5 @@ HF `cwx-umich/tacguide-eval-traces`（公开）。
 ## 参考数（TacitTouch 论文，UniVTAC 四任务平均）
 
 vision-only π0.5 61.5，SimpleTouch 教师 79.5，TacitTouch 学生 77.5。
-本机复现（带上面三处补丁，各 100 种子，error 0，2026-12-08）：TacitTouch lift_bottle 94/100、put_bottle_in_shelf 37/100；SimpleTouch 教师 insert_hole 83/100（论文 85）、pull_out_key 62/100（论文 62）；OPSD insert_hole 学生（纯视觉 head，H25）global_step_1000 26/100、global_step_2000 25/100、global_step_3000 30/100；全 q 版（query_mode=all）global_step_1000 27/100。
+本机复现（带上面三处补丁，各 100 种子，error 0，2026-12-08）：TacitTouch lift_bottle 94/100、put_bottle_in_shelf 37/100；SimpleTouch 教师 insert_hole 83/100（论文 85）、pull_out_key 62/100（论文 62）；OPSD insert_hole 学生（纯视觉 head，H25）global_step_1000 26/100、global_step_2000 25/100、global_step_3000 30/100；全 q 版（query_mode=all）global_step_1000 27/100、global_step_2000 24/100。
 SimpleTouch 教师评测入口：`TASK=<task> CKPT_PATH=<dir> SIMPLETOUCH_EVAL_GPUS=0 bash scripts/simpletouch/evaluate_univtac.sh`（触觉由服务端决定；launcher.log 里的 "use_tactile": false 只是 yml 默认值）。
