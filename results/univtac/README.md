@@ -35,6 +35,7 @@ Checkpoint 来自 cwx 训练，通过 HF `cwx-umich/tacguide-ckpts` 传输。
 | per-sample q | 3000 | 30 | `univtac_insert_hole_OPSD/global_step_3000` | 2026-12-08 |
 | 全 q（query_mode=all） | 1000 | 27 | `univtac_insert_hole_OPSD_allq/global_step_1000` | 2026-12-08 |
 | 全 q（query_mode=all） | 2000 | 24 | `univtac_insert_hole_OPSD_allq/global_step_2000` | 2026-12-08 |
+| per-sample q（从 3000 续训，后半段开了 gradient checkpointing） | 4000 | 23 | `univtac_insert_hole_OPSD/global_step_4000` | 2026-12-08 |
 
 在 30% 左右的成功率下，100 个种子的标准差约 4.5 个点。所以这些 checkpoint 之间没有可测出的差别，都远低于教师的 83。
 
@@ -60,6 +61,12 @@ Checkpoint 来自 cwx 训练，通过 HF `cwx-umich/tacguide-ckpts` 传输。
   - 倾斜方向全部和 `rotate` 一致：rotate=π 时为负，rotate=0 时为正，没有一例方向相反。
   - 环境脚本本来就是先倾斜 30° 找到孔边，再扶正插入。学生的问题是没有在接触后扶正，而不是选错了方向。
 - 另外 22 个失败结束时基本竖直，但同样只插进约 1 cm，可能是几毫米的位置偏差（还没有分析）。
+
+### per-sample gs4000 和此前 5 个学生 run 的对比
+
+- step 4000 失败了 11 个"常成功"的种子（此前 5 个学生中至少 3 个成功）：4、6、12、21、26、36、38、56、58、68、77。其中 12 和 68 是此前 5/5 都成功的。
+- 新成功的种子只有 2 个（此前 0/5）：34、90。
+- 与 gs3000 逐种子配对：gs3000 成功而 gs4000 失败的有 13 个，反过来的有 6 个（McNemar 精确检验 p≈0.17）。在 100 个种子上看不出显著退化。
 
 ### 对比视频
 
