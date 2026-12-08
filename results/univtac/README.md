@@ -1,0 +1,69 @@
+# UniVTAC 评测结果
+
+所有 UniVTAC 仿真评测结果汇总在这里。评测流程见 skill `tacguide-eval-univtac`。
+
+## 公共设置
+
+- 评测器：SimpleTouch 仓库（commit `212506b`）官方 UniVTAC 评测脚本，autodl RTX 4090。
+- 种子：官方 100 个（1000000–1000099）。成功率 = success / (success + failed)；下表所有 run 的 error 都是 0。
+- 本地补丁（报告结果时必须注明，详见 skill）：
+  1. `deploy_policy.py`：rgb_marker 检查只在 use_tactile 时做；
+  2. TacEx marker 凸包补丁；
+  3. 安装偏差（CUDA/pip 源等）。
+- 原始结果在 autodl 的 `/root/autodl-tmp/results_{simpletouch,tacittouch,ours}/` 下，每个 run 的目录里有 `metadata.json`（汇总）和 `metadata/worker_0.json`（逐种子）。
+
+## 官方 checkpoint 复现
+
+| 模型 | 任务 | 输入 | 成功 / 100 | 论文 | 日期 |
+|---|---|---|---|---|---|
+| SimpleTouch 教师 | insert_hole | 视觉 + 触觉 | 83 | 85 | 2026-12-08 |
+| SimpleTouch 教师 | pull_out_key | 视觉 + 触觉 | 62 | 62 | 2026-12-08 |
+| TacitTouch 学生 | lift_bottle | 纯视觉（head） | 94 | — | 2026-12-08 |
+| TacitTouch 学生 | put_bottle_in_shelf | 纯视觉（head） | 37 | — | 2026-12-08 |
+
+论文参考（UniVTAC 四任务平均）：vision-only π0.5 61.5，SimpleTouch 教师 79.5，TacitTouch 学生 77.5。
+
+## OPSD 学生：insert_hole
+
+设置：纯视觉（head 相机），`use_tactile=false`，execution horizon 25。教师是 SimpleTouch insert_hole（83/100）。
+Checkpoint 来自 cwx 训练，通过 HF `cwx-umich/tacguide-ckpts` 传输。
+
+| 变体 | step | 成功 / 100 | HF 子目录 | 日期 |
+|---|---|---|---|---|
+| per-sample q | 1000 | 26 | `univtac_insert_hole_OPSD/global_step_1000` | 2026-12-08 |
+| per-sample q | 2000 | 25 | `univtac_insert_hole_OPSD/global_step_2000` | 2026-12-08 |
+| per-sample q | 3000 | 30 | `univtac_insert_hole_OPSD/global_step_3000` | 2026-12-08 |
+| 全 q（query_mode=all） | 1000 | 27 | `univtac_insert_hole_OPSD_allq/global_step_1000` | 2026-12-08 |
+| 全 q（query_mode=all） | 2000 | 24 | `univtac_insert_hole_OPSD_allq/global_step_2000` | 2026-12-08 |
+
+在 30% 左右的成功率下，100 个种子的标准差约 4.5 个点。所以这些 checkpoint 之间没有可测出的差别，都远低于教师的 83。
+
+逐种子结果见 [`insert_hole_per_seed.csv`](insert_hole_per_seed.csv)：1 = 成功，`rotate` 是环境随机出的底座朝向。
+
+### 逐种子分析（2026-12-08）
+
+**各个学生成功的种子高度重合。** 下表统计 5 个学生 run 里每个种子成功了几次，并和"各 run 相互独立"时的期望比较：
+
+| 成功的 run 数 | 0 | 1 | 2 | 3 | 4 | 5 |
+|---|---|---|---|---|---|---|
+| 实际种子数 | 52 | 10 | 14 | 10 | 6 | 8 |
+| 独立时的期望 | 21.6 | 38.8 | 27.8 | 10.0 | 1.8 | 0.1 |
+
+- 5 个 run 全部成功的种子有 8 个：+3、12、24、27、29、42、62、68。
+- 教师成功、而 5 个学生全部失败的种子有 37 个；学生成功、教师失败的只有 2 个。
+- 含义：各 checkpoint 实际上是同一个策略，只在少数边缘种子上不同。比较 checkpoint 时应在同一批种子上做配对检验（如 McNemar），不要直接比成功率。
+
+**失败的方式**（per-sample gs3000，结束时插针相对孔的位姿）：
+
+- 教师和学生的成功案例：结束时倾斜约 ±3°，插入深度 4 cm。
+- 学生失败的 69 个种子里，47 个结束时仍倾斜 30–60°，卡在孔口约 1 cm 深。
+  - 倾斜方向全部和 `rotate` 一致：rotate=π 时为负，rotate=0 时为正，没有一例方向相反。
+  - 环境脚本本来就是先倾斜 30° 找到孔边，再扶正插入。学生的问题是没有在接触后扶正，而不是选错了方向。
+- 另外 22 个失败结束时基本竖直，但同样只插进约 1 cm，可能是几毫米的位置偏差（还没有分析）。
+
+### 对比视频
+
+教师成功、5 个学生全部失败的那些种子，我做了上下拼接的对比视频：上面是教师，下面是 per-sample gs3000。
+
+- autodl：`/root/autodl-tmp/cmp_videos/`
+- Mac 临时目录（会被清理）：`/private/tmp/claude-501/s/286685296186/scratchpad/cmp/`
