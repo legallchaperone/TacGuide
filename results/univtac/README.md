@@ -36,6 +36,7 @@ Checkpoint 来自 cwx 训练，通过 HF `cwx-umich/tacguide-ckpts` 传输。
 | 全 q（query_mode=all） | 1000 | 27 | `univtac_insert_hole_OPSD_allq/global_step_1000` | 2026-12-08 |
 | 全 q（query_mode=all） | 2000 | 24 | `univtac_insert_hole_OPSD_allq/global_step_2000` | 2026-12-08 |
 | per-sample q（从 3000 续训，后半段开了 gradient checkpointing） | 4000 | 23 | `univtac_insert_hole_OPSD/global_step_4000` | 2026-12-08 |
+| 全 q（query_mode=all） | 3000 | 20 | `univtac_insert_hole_OPSD_allq/global_step_3000` | 2026-12-08 |
 
 在 30% 左右的成功率下，100 个种子的标准差约 4.5 个点。所以这些 checkpoint 之间没有可测出的差别，都远低于教师的 83。
 
@@ -67,6 +68,19 @@ Checkpoint 来自 cwx 训练，通过 HF `cwx-umich/tacguide-ckpts` 传输。
 - step 4000 失败了 11 个"常成功"的种子（此前 5 个学生中至少 3 个成功）：4、6、12、21、26、36、38、56、58、68、77。其中 12 和 68 是此前 5/5 都成功的。
 - 新成功的种子只有 2 个（此前 0/5）：34、90。
 - 与 gs3000 逐种子配对：gs3000 成功而 gs4000 失败的有 13 个，反过来的有 6 个（McNemar 精确检验 p≈0.17）。在 100 个种子上看不出显著退化。
+
+### 全 q gs3000
+
+- 第一次运行在 seed 13 之后坏了：每个种子开局 12 s 就失败，原因是仿真里机械臂移到初始位姿时运动规划失败（`Arm motion planning failed on action 0`），这时策略还没有出过动作。那次结果作废，备份在 autodl 的 `results_ours/_broken_aq3000_run1`，上表是重跑的数。以后日志里出现这条报错就要立刻停掉重跑。
+- 和此前的 run 比：失去 5 个"常成功"的种子（此前 6 个学生 run 中至少 4 个成功）：2、7、12、28、79；新成功 1 个（此前 0/6）：52。与全 q gs2000 配对 12 vs 8，p≈0.50。
+
+### 评测本身不是确定性的
+
+同一个 checkpoint（全 q gs3000）、同样的种子和设置跑两次，前 13 个种子里有 3 个结果不同（8、11、12）。也就是说，即使模型不变，评测本身也会让大约 20% 的种子翻转结果。
+
+所以：
+- checkpoint 之间单个种子的得失（包括上面列的"失去 / 新成功"）有相当一部分是这种噪声。
+- 要估出评测噪声有多大，最直接的办法是把同一个 checkpoint 再跑一到两次。
 
 ### 对比视频
 
