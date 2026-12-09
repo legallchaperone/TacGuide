@@ -20,6 +20,7 @@
 | SimpleTouch 教师 | pull_out_key | 视觉 + 触觉 | 62 | 62 | 2026-12-08 |
 | TacitTouch 学生 | lift_bottle | 纯视觉（head） | 94 | — | 2026-12-08 |
 | TacitTouch 学生 | put_bottle_in_shelf | 纯视觉（head） | 37 | — | 2026-12-08 |
+| SimpleTouch 教师 | put_bottle_in_shelf | 视觉+触觉（head） | 46 | — | 2026-12-09 |
 
 论文参考（UniVTAC 四任务平均）：vision-only π0.5 61.5，SimpleTouch 教师 79.5，TacitTouch 学生 77.5。
 
