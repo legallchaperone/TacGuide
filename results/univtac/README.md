@@ -41,6 +41,7 @@ Checkpoint 来自 cwx 训练，通过 HF `cwx-umich/tacguide-ckpts` 传输。
 | per-sample q（从 3000 续训，后半段开了 gradient checkpointing） | 4000 | 23 | `univtac_insert_hole_OPSD/global_step_4000` | 2026-12-08 |
 | per-sample q（最终） | 5000 | 23 | `univtac_insert_hole_OPSD/global_step_5000` | 2026-12-09 |
 | 全 q（query_mode=all） | 4000 | 23 | `opsd_allq_insert_hole/global_step_4000` | 2026-12-09 |
+| per-sample q · **put_bottle_in_shelf** | 1000 | 28 | `opsd_put_bottle_in_shelf/global_step_1000` | 2026-12-10 |
 | 全 q（query_mode=all） | 3000 | 20 | `univtac_insert_hole_OPSD_allq/global_step_3000` | 2026-12-08 |
 
 在 30% 左右的成功率下，100 个种子的标准差约 4.5 个点。所以这些 checkpoint 之间没有可测出的差别，都远低于教师的 83。
