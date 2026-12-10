@@ -45,6 +45,7 @@ Checkpoint 来自 cwx 训练，通过 HF `cwx-umich/tacguide-ckpts` 传输。
 | per-sample q · **lift_bottle** | 1000 | 93 | `opsd_lift_bottle/global_step_1000` | 2026-12-10 |
 | per-sample q · **pull_out_key** | 1000 | 32 | `opsd_pull_out_key/global_step_1000` | 2026-12-10 |
 | per-sample q · **lift_can**（head+wrist） | 1000 | 63 | `opsd_lift_can/global_step_1000` | 2026-12-10 |
+| per-sample q · **insert_tube**（head+wrist，H25） | 1000 | 59（3 个种子 0/46/88 环境运动规划报错，计为失败；去掉后 59/97） | `opsd_insert_tube/global_step_1000` | 2026-12-10 |
 | 全 q（query_mode=all） | 3000 | 20 | `univtac_insert_hole_OPSD_allq/global_step_3000` | 2026-12-08 |
 
 在 30% 左右的成功率下，100 个种子的标准差约 4.5 个点。所以这些 checkpoint 之间没有可测出的差别，都远低于教师的 83。
