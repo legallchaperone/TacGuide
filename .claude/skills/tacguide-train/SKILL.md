@@ -69,6 +69,60 @@ OPSD 必须用冻结的 A 当 teacher（`--self-teacher` 会崩：teacher_fm 从
 6. **看护**：单卡用 `training/watch_ab.sh <task>_A:<gpu> <task>_B:<gpu>`（自动从最近 checkpoint 续训，多卡它不管）。`checks/plot_loss.py` 画曲线。wandb 要用 `TG_WANDB=1 TG_WANDB_PROXY=socks5h://127.0.0.1:<port>`，经 Mac 的 `ssh -R` 反向转发。
 7. **收尾**：确认 `<step>/model.safetensors` 在、A/B 归一化统计相同；用 `checks/probe_chunks.py` 或 `diagnostics/bias.py` 量静止帧上每块动作的固定偏移；中间 checkpoint 先传 ModelScope 再删（删要 Simon 确认）。评估服务器一律带显式 `--step`。
 
+## 网速：慢了立刻处理，别让 GPU 等（2026-12-10 教训）
+
+**规则**：下载或上传只要低于 **20 MB/s**、持续 2 分钟以上，而且有 GPU 在等这份数据（或者 GPU 空着），就马上停下手头别的事去查、去修。不要只汇报"还要几个小时"，然后让卡空等。用 `/proc/net/dev` 测网卡速率，用 `du` 测目标文件的增长速度，两个都要看。
+
+cwx 的网络情况（2026-12-10 实测）：
+
+| 路径 | 实测速度 | 说明 |
+| --- | --- | --- |
+| `huggingface.co` 直连 | 0 | 不通 |
+| 任何地址经 `.bashrc` 里的本机代理（`HTTP(S)_PROXY`，登录 shell 默认就带） | 单连接 6–8 MB/s，16 路约 15 MB/s | ssh 进去跑的所有东西默认都走它，包括 `hf-mirror.com`、`snapshot_download` |
+| `hf-mirror.com` **直连**（先 `unset http_proxy https_proxy all_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY`） | 单连接 8 MB/s，**16 路并行分段 57 MB/s** | 镜像会 302 到 HF 的 CDN，带 `-L`；并行要按字节范围分段（`curl -r a-b`） |
+| 上传到 HF（经代理） | 约 110 MB/s | 瓶颈在 `/data2` 读盘算哈希，不在网络 |
+
+做法：
+- 下载大文件（teacher 权重、数据集）用 `/data2/cwx/TacGuide/fast_dl.sh <task>`：hf-mirror 直连，权重 16 路分段，数据集 8 个文件并行。下完一律核对 sha256（LFS oid 或数据集 `norm_stats.json` 里的值）。
+- **分段下载不要直接写到 `/data2`**。那是一块很忙的机械盘，16 路随机写会把 socket 接收队列堵满，网速掉到 0。先写到 NVMe（`/home/cwx/univtac_fast`），下完再顺序拷过去（`dd bs=64M oflag=direct`）。**不要用 `/dev/shm` 中转或长期存放**，原因见下一节。
+- `snapshot_download` 默认走 xet：出现过收尾时卡住 25 分钟、文件 sha256 不对的情况。要用就设 `HF_HUB_DISABLE_XET=1`，并且照样核对 sha256。
+- 多个任务要准备时，下载按顺序一个一个来（总带宽是瓶颈）。核对和生成 student init 在后台并行，不要一个任务全部做完才开始下一个。
+- 上传、搬文件、核对哈希都会和训练抢 `/data2` 的 IO。存 checkpoint 时，这些要暂停（`io_yield.sh` 会自动做）；否则一次存盘从 20 分钟拖到 50 分钟以上。
+
+## 内存：整机共享 400 GiB 上限，`/dev/shm` 也算（2026-12-10 教训）
+
+**现象**：5 个 OPSD 同时跑，我还在 `/dev/shm` 放了约 97 GB 的 teacher、student init 和推理包。半小时内我的所有进程被整组杀了两次，负载冲到 6000 以上，ssh 也断了。
+
+**原因**：
+- `/sys/fs/cgroup/user.slice/memory.high` = 400 GiB，`memory.max` = 450 GiB，**所有普通用户合计**共用。别人平时用 100–270 GB。
+- `/dev/shm` 的内容属于 shmem，不能回收，一直算在我的 cgroup 里。
+- 每个单卡 OPSD 训练还要占几十 GB 主机内存。
+- 合计撞到 memory.high 后，所有人被强制回收、大面积卡住；systemd-oomd 挑回收量最大的（我的）会话组整组杀掉。
+
+**做法**：
+- **不要往 `/dev/shm` 放大文件**（权重、数据、推理包）。放 NVMe；NVMe 满了就放 `/data2`，或者删掉能很快重下的数据集（hf-mirror 直连几分钟就能下回来）。
+- **启动前算内存账**：`cat /sys/fs/cgroup/user.slice/memory.current`，以及各个 `user-*.slice/memory.current`。我自己的总量（训练个数 × 单个训练的 RSS + shmem）要明显低于 400 GiB 减去别人的用量，留出别人突增的余量。单个训练的实际 RSS 要在第一个训练跑起来后用 `memory.current` 量，不要靠猜。
+- **每个训练单独一个 ssh 会话启动**（一个会话就是一个 scope，oomd 按 scope 杀）。Mac 的 ssh 配置开了连接复用（`ControlMaster auto`），所有 `ssh cwx` 其实共用同一个会话、同一个 scope。所以启动训练必须用 `ssh -o ControlMaster=no -o ControlPath=none cwx ...`，再用 `cat /proc/self/cgroup` 确认 scope 不一样。不要让一个调度脚本在自己的会话里启动所有训练：之前抢卡脚本 `gpu_scout.sh` 这样做，一杀就全没了。
+- **加载权重要排队**：`run_task.sh` 里有一把 flock 加载锁，同一时间只让一个训练加载。
+- 被杀之后，先看 `memory.current` 和 `/proc/pressure/memory`，降下来再一个一个重启，不要一次全拉起来。
+
+## 存储：checkpoint 写 `/data/cwx`（NVMe），不写 `/data2`（2026-12-10）
+
+- `/data2`（`sda`，22 TB 机械盘）几乎满，而且被全机的随机读写占满：实测总共约 150 次读写/秒，读 18 MB/s、写 8.5 MB/s。一个 50 GB 的 OPSD checkpoint 在上面每秒只能写约 1 MB，训练会卡在存盘上好几个小时。
+- `/data`（`nvme1n1`，14 TB 固态盘，2026-12-10 时还有 1.6 TB 空闲）上有我们账号自己的目录 `/data/cwx`，顺序写实测 2.7 GB/s。**从现在起 checkpoint、推理包、teacher、student init 都放 `/data/cwx/TacGuide/...`。** 旧脚本里写死的 `/data2` 路径，用目录级软链指过去（`outputs/.../checkpoints`、`eval_bundles/opsd_<task>`；工具是 `redirect_ck.sh <task>`）。
+- 这块盘是共享的，已经用了 88%。每个任务本地只留最新的 checkpoint，旧的传到 HF、核对通过再删（`ckpt_cycle_task.sh`）。用量要汇报给 Simon。
+- **正在存盘的训练不要为了换盘去停**（Simon 2026-12-10：“就等他存好，不然完全浪费训练时间了，而且 /data2 说不定会变好”）。只对新开的训练，或者本来就要重启的训练换存储位置。我那次停了 3 个正在存第 1000/2000 步的训练，白白丢掉约 9 小时 GPU 时间。
+
+## checkpoint 的一生：存盘 → 传 HF → 逐文件核对 → 删本地（Simon 2026-12-10）
+
+- 流程由 `ckpt_cycle_task.sh <task>` 自动完成：等 `global_step_N/_SUCCESS` →（只有评测用的步数才导推理包）→ `hf_upload_step.py` 把这一步传到公开 HF 仓库 `cwx-umich/tacguide-univtac-opsd-<task>` → 核对 → 记到 `logs/univtac_opsd_<task>/hf_verified.txt` → 删本地。
+- **“传对了”的标准**：本地每个文件在 HF 上都存在，大小一样，内容哈希一样（LFS 大文件比 sha256 和 LFS oid，小文件比 git blob sha1）。只比大小不算数。打印 `VERIFIED` 才删，`VERIFY_FAILED` 一律不删、要去查。
+- 核对时要重读整个 checkpoint（50 GB），所以 checkpoint 必须在固态盘（`/data/cwx`）上；在 `/data2` 机械盘上读一遍要好几个小时。
+- 例外：训练还在跑时，最新的那个 checkpoint 留着用来断点续训，下一个核对通过、或者训练结束时再删。
+- 评测只用 step 1000 和 step 3000 两个包，按出包先后排队评（Simon 2026-12-10）；其余步数只上传、不导包。
+- cwx 出网很窄（2026-12-10 别人大量下载时总共只剩约 3 MB/s）。checkpoint 备份是后台活，给 e3 推评测包让路：`net_yield.sh` 让整机同时只传一个 checkpoint；文件 `logs/PAUSE_CKPT_UPLOADS` 存在时全部暂停（e3 推包前 touch，推完 rm）。几个任务的 checkpoint 同时上传曾把 e3 推包压到 50 kB/s。
+- 别用 `pkill -f <模式>`：模式会匹配到自己那条 ssh 命令把它杀掉（exit 255）。按 PID 或 tmux 会话停。
+
 ## 踩过的坑
 
 | 现象 | 原因 | 做法 |
