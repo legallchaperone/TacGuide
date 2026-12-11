@@ -4,7 +4,7 @@
 SimpleTouch's UniVTAC loader reads <root>/<task>/clean/<i>.hdf5 for a contiguous range
 of integers and checks every file against the episode list in the normalisation
 statistics file. So a round is a directory of symbolic links plus a derived statistics
-file; no SimpleTouch code is changed and no data is copied:
+file; no SimpleTouch code is changed:
 
     <output>/round.json                         what is in the round, and where it came from
     <output>/train/<task>/clean/{0..N-1}.hdf5   demonstrations first, then the training rollouts by seed
@@ -16,6 +16,12 @@ The derived norm_stats.json carries the teacher's statistics unchanged (the froz
 teacher and the student initialised from it must keep seeing inputs normalised the way
 the teacher was trained) and replaces only the episode list with this round's files.
 settings.validate_training_config checks that the statistics equal the teacher's.
+
+The loader stacks the decoded frames of different episodes into one batch, so every file
+of a round must hold images of the demonstrations' size. The evaluator renders larger ones
+(640x360 and 400x300 on SimpleTouch's frozen runtime, where the published demonstrations
+hold 480x270 and 320x240). A rollout recorded at another size is therefore not linked but
+copied into the round with its images shrunk; the recorded file stays as it is.
 
 The episode list records each file's size and mtime, which the loader compares at
 start-up. Build the round on the training machine, after the rollouts have arrived.
@@ -31,8 +37,10 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import random
 import shlex
+import sys
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -40,6 +48,7 @@ from pathlib import Path
 ROUND_MANIFEST = "round.json"
 KEPT_RESULTS = ("success", "failed")
 GLOBAL_BATCH = 64
+IMAGE_LEAVES = ("rgb", "rgb_marker")  # the JPEG streams of a demonstration and of a recorded rollout
 
 
 @dataclass(frozen=True)
@@ -140,6 +149,129 @@ def scan_rollouts(directories: list[Path], task: str) -> list[Episode]:
     return [episodes[seed] for seed in sorted(episodes)]
 
 
+def _decode_image(encoded):
+    """One stored JPEG as the loader decodes it: the numeric channel order of the file, no swap."""
+    import cv2
+    import numpy as np
+
+    if isinstance(encoded, np.ndarray) and encoded.dtype == np.uint8:
+        buffer = encoded.reshape(-1)
+    else:
+        buffer = np.frombuffer(bytes(encoded), dtype=np.uint8)
+    image = cv2.imdecode(buffer, cv2.IMREAD_COLOR)
+    if image is None:
+        raise ValueError("A stored frame is not a JPEG image")
+    return image
+
+
+def _encode_image(image) -> bytes:
+    """The recorder's and UniVTAC's encoding (collect/recorder.py encode_jpeg): the array as it is."""
+    import cv2
+
+    ok, encoded = cv2.imencode(".jpg", image)
+    if not ok:
+        raise ValueError("JPEG encoding failed")
+    data = encoded.tobytes()
+    if data.endswith(b"\x00"):  # fixed-length HDF5 strings drop trailing NULs
+        raise ValueError("JPEG stream ends in a NUL byte")
+    return data
+
+
+def _dataset_names(file) -> list[str]:
+    import h5py
+
+    names: list[str] = []
+    file.visititems(lambda name, item: names.append(name) if isinstance(item, h5py.Dataset) else None)
+    return names
+
+
+def image_shapes(path: Path) -> dict[str, tuple[int, int]]:
+    """(height, width) of every JPEG stream of an episode file, read from its first frame."""
+    import h5py
+
+    shapes: dict[str, tuple[int, int]] = {}
+    with h5py.File(path, "r") as file:
+        for name in _dataset_names(file):
+            if name.rsplit("/", 1)[-1] in IMAGE_LEAVES and file[name].shape[0]:
+                height, width = _decode_image(file[name][0]).shape[:2]
+                shapes[name] = (int(height), int(width))
+    return shapes
+
+
+def demo_image_shapes(demos: list[Episode]) -> dict[str, tuple[int, int]]:
+    """The image sizes of the demonstrations, which every file of the round must have."""
+    reference: dict[str, tuple[int, int]] = {}
+    for episode in demos:
+        shapes = image_shapes(Path(episode.source))
+        if not reference:
+            reference = shapes
+        elif shapes != reference:
+            raise ValueError(f"{episode.source} holds images of sizes {shapes}; the first demonstration, {reference}")
+    if "observation/head/rgb" not in reference:
+        raise ValueError("The demonstrations hold no head camera image")
+    return reference
+
+
+def resize_plan(path: Path, reference: dict[str, tuple[int, int]]) -> dict[str, tuple[int, int]]:
+    """The JPEG streams of a rollout that are not the demonstrations' size, with the size they have.
+
+    Streams the demonstrations do not hold are left alone: a loader set up for the
+    demonstrations never reads them.
+    """
+    native: dict[str, tuple[int, int]] = {}
+    for stream, (height, width) in image_shapes(path).items():
+        if stream not in reference or reference[stream] == (height, width):
+            continue
+        target_height, target_width = reference[stream]
+        sizes = f"{stream} is {width}x{height}, the demonstrations hold {target_width}x{target_height}"
+        if height * target_width != width * target_height:
+            raise ValueError(f"{path}: {sizes}: another aspect ratio, which resizing alone cannot bring together")
+        if height < target_height:
+            raise ValueError(f"{path}: {sizes}; only shrinking a rollout is supported")
+        native[stream] = (height, width)
+    return native
+
+
+def convert_rollout(
+    source: Path, destination: Path, reference: dict[str, tuple[int, int]], native: dict[str, tuple[int, int]],
+) -> None:
+    """Write a copy of a recorded episode whose images have the demonstrations' sizes.
+
+    Every frame of the streams in native is decoded, shrunk by area averaging (the closest
+    to rendering at the smaller size) and encoded again as the recorder does. All other
+    streams and the attributes are copied unchanged, and the sizes the images had are kept
+    in the attribute resized_from. source is only read.
+    """
+    import cv2
+    import h5py
+
+    destination = Path(destination)
+    temporary = destination.with_name(f"{destination.name}.tmp{os.getpid()}")
+    try:
+        with h5py.File(source, "r") as old, h5py.File(temporary, "w") as new:
+            for name in _dataset_names(old):
+                parent, _, leaf = name.rpartition("/")
+                group = new.require_group(parent) if parent else new
+                if name not in native:
+                    old.copy(old[name], group, name=leaf)
+                    continue
+                height, width = reference[name]
+                frames = []
+                for index in range(old[name].shape[0]):
+                    image = _decode_image(old[name][index])
+                    if tuple(image.shape[:2]) != tuple(native[name]):
+                        raise ValueError(f"{source}: frame {index} of {name} is not {native[name]} like its first frame")
+                    frames.append(_encode_image(cv2.resize(image, (width, height), interpolation=cv2.INTER_AREA)))
+                group.create_dataset(leaf, data=frames, dtype=f"S{max(len(frame) for frame in frames)}")
+            for key, value in old.attrs.items():
+                new.attrs[key] = value
+            new.attrs["resized_from"] = json.dumps({name: list(shape) for name, shape in sorted(native.items())})
+        os.replace(temporary, destination)
+    finally:
+        if temporary.exists():
+            temporary.unlink()
+
+
 def choose_heldout(seeds: list[int], count: int, rng_seed: int = 0) -> list[int]:
     """count seeds, the same for the same seed list and rng_seed."""
     seeds = sorted(set(seeds))
@@ -162,17 +294,35 @@ def earlier_round(manifest_path: Path) -> dict:
     }
 
 
-def link_split(root: Path, task: str, episodes: list[Episode]) -> list[Path]:
+def place_split(
+    root: Path, task: str, episodes: list[Episode], reference: dict[str, tuple[int, int]],
+    resize: dict[str, dict[str, tuple[int, int]]],
+) -> list[Path]:
+    """<root>/<task>/clean/<i>.hdf5 for every episode, in order.
+
+    A link to the source, or for the sources listed in resize (resize_plan() of each) a copy
+    with the images shrunk. Every file placed is checked to hold the demonstrations' sizes.
+    """
     directory = Path(root) / task / "clean"
     if directory.exists() and any(directory.iterdir()):
         raise FileExistsError(f"Refusing to build into the non-empty directory {directory}")
     directory.mkdir(parents=True, exist_ok=True)
-    links = []
+    files, copies = [], sum(bool(resize.get(episode.source)) for episode in episodes)
     for index, episode in enumerate(episodes):
-        link = directory / f"{index}.hdf5"
-        link.symlink_to(episode.source)
-        links.append(link)
-    return links
+        path = directory / f"{index}.hdf5"
+        native = resize.get(episode.source)
+        if native:
+            convert_rollout(Path(episode.source), path, reference, native)
+            done = sum(not file.is_symlink() for file in files) + 1
+            if done == copies or done % 20 == 0:
+                print(f"{Path(root).name}: shrunk the images of {done}/{copies} rollouts", file=sys.stderr, flush=True)
+        else:
+            path.symlink_to(episode.source)
+        wrong = {stream: shape for stream, shape in image_shapes(path).items() if reference.get(stream, shape) != shape}
+        if wrong:
+            raise ValueError(f"{path} ({episode.source}) holds images of sizes {wrong}; the demonstrations, {reference}")
+        files.append(path)
+    return files
 
 
 def episode_records(links: list[Path], episodes: list[Episode]) -> list[dict]:
@@ -211,15 +361,26 @@ def steps_per_pass(frames: int, *, micro_batch: int, world_size: int = 1, global
     return max(1, ((frames // world_size) // micro_batch) // accumulation)
 
 
-def _write_split(root: Path, task: str, episodes: list[Episode], teacher_stats: Path) -> dict:
-    links = link_split(root, task, episodes)
+def _write_split(
+    root: Path, task: str, episodes: list[Episode], teacher_stats: Path,
+    reference: dict[str, tuple[int, int]], resize: dict[str, dict[str, tuple[int, int]]],
+) -> dict:
+    links = place_split(root, task, episodes, reference, resize)
     stats_path = Path(root) / "norm_stats.json"
     stats_path.write_text(json.dumps(derive_norm_stats(teacher_stats, episode_records(links, episodes)), indent=2) + "\n")
     rollouts = [episode for episode in episodes if episode.kind == "rollout"]
     return {
         "root": str(Path(root).resolve()),
         "norm_stats": str(stats_path.resolve()),
-        "episodes": [{"index": index, **asdict(episode)} for index, episode in enumerate(episodes)],
+        "episodes": [
+            {
+                "index": index, **asdict(episode),
+                **({"resized_from": {stream: list(shape) for stream, shape in sorted(resize[episode.source].items())}}
+                   if resize.get(episode.source) else {}),
+            }
+            for index, episode in enumerate(episodes)
+        ],
+        "rollout_resized": sum(bool(resize.get(episode.source)) for episode in episodes),
         "frames": sum(episode.frames for episode in episodes),
         "demo_frames": sum(episode.frames for episode in episodes if episode.kind == "demo"),
         "rollout_frames": sum(episode.frames for episode in rollouts),
@@ -271,6 +432,10 @@ def build_round(
     statistics_task = (teacher_document.get("metadata") or {}).get("task")
     if statistics_task != task:
         raise ValueError(f"{teacher_norm_stats} holds the statistics of task {statistics_task!r}, not {task!r}")
+    # Decided for every rollout before anything is written: a rollout that cannot be brought
+    # to the demonstrations' image sizes stops the build while the output is still untouched.
+    reference = demo_image_shapes(demos)
+    resize = {episode.source: resize_plan(Path(episode.source), reference) for episode in rollouts}
     manifest = {
         "version": 1,
         "task": task,
@@ -285,10 +450,13 @@ def build_round(
         "heldout_new_seeds": drawn,
         "heldout_rng_seed": heldout_rng_seed,
         "rollout_tags": sorted({episode.tag for episode in rollouts if episode.tag}),
-        "splits": {"train": _write_split(output / "train", task, train, teacher_norm_stats)},
+        "image_shapes": {stream: list(shape) for stream, shape in sorted(reference.items())},
+        "splits": {"train": _write_split(output / "train", task, train, teacher_norm_stats, reference, resize)},
     }
     if held_episodes:
-        manifest["splits"]["heldout"] = _write_split(output / "heldout", task, held_episodes, teacher_norm_stats)
+        manifest["splits"]["heldout"] = _write_split(
+            output / "heldout", task, held_episodes, teacher_norm_stats, reference, resize,
+        )
     (output / ROUND_MANIFEST).write_text(json.dumps(manifest, indent=2) + "\n")
     return manifest
 
@@ -368,6 +536,7 @@ def main() -> None:
                 f"{name}: {len(entry['episodes'])} episodes, {entry['frames']} frames "
                 f"(demonstrations {entry['demo_frames']}, rollouts {entry['rollout_frames']}: "
                 f"{entry['rollout_success']} success / {entry['rollout_failed']} failed)"
+                + (f"; {entry['rollout_resized']} rollouts copied with images of the demonstrations' size" if entry["rollout_resized"] else "")
             )
         print(args.output / ROUND_MANIFEST)
     else:

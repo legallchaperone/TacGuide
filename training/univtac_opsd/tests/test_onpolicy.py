@@ -20,6 +20,7 @@ import time
 from pathlib import Path
 from types import SimpleNamespace
 
+import cv2
 import h5py
 import numpy as np
 import pytest
@@ -49,18 +50,20 @@ def smooth_image(shape, step: int, blue: int) -> np.ndarray:
     return image
 
 
-def live_observation(step: int, *, live_names: bool = False, fields=("rgb", "rgb_marker")) -> dict:
+def live_observation(
+    step: int, *, live_names: bool = False, fields=("rgb", "rgb_marker"), head_shape=HEAD_SHAPE, touch_shape=TOUCH_SHAPE,
+) -> dict:
     left, right = ("left_tactile", "right_tactile") if live_names else ("left_gsmini", "right_gsmini")
     joint = torch.arange(9, dtype=torch.float32) * 0.1 + step
     return {
         "observation": {
-            "head": {"rgb": torch.from_numpy(smooth_image(HEAD_SHAPE, step, 40))},
-            "wrist": {"rgb": torch.from_numpy(smooth_image(HEAD_SHAPE, step, 90))},
+            "head": {"rgb": torch.from_numpy(smooth_image(head_shape, step, 40))},
+            "wrist": {"rgb": torch.from_numpy(smooth_image(head_shape, step, 90))},
         },
         "embodiment": {"joint": joint, "ee": torch.ones(7) * step},
         "tactile": {
-            left: {field: torch.from_numpy(smooth_image(TOUCH_SHAPE, step, 120 + 60 * index)) for index, field in enumerate(fields)},
-            right: {field: torch.from_numpy(smooth_image(TOUCH_SHAPE, step, 150 + 60 * index)) for index, field in enumerate(fields)},
+            left: {field: torch.from_numpy(smooth_image(touch_shape, step, 120 + 60 * index)) for index, field in enumerate(fields)},
+            right: {field: torch.from_numpy(smooth_image(touch_shape, step, 150 + 60 * index)) for index, field in enumerate(fields)},
         },
         "actor": {},
         "step": 2 * step,
@@ -704,10 +707,10 @@ def write_demo(path: Path, frames: int) -> None:
             del file.attrs[name]
 
 
-def write_rollout(directory: Path, seed: int, frames: int, result: str, task: str = TASK) -> Path:
+def write_rollout(directory: Path, seed: int, frames: int, result: str, task: str = TASK, **shapes) -> Path:
     episode = recorder.EpisodeRecorder(seed=seed)
     for step in range(frames):
-        episode.append(recorder.snapshot(live_observation(step)), action=np.zeros(8), replan=step == 0, chunk_index=step)
+        episode.append(recorder.snapshot(live_observation(step, **shapes)), action=np.zeros(8), replan=step == 0, chunk_index=step)
     return episode.write(directory / f"{seed}.hdf5", {"task": task, "result": result, "tag": "opsd_gs3000"})
 
 
@@ -875,6 +878,85 @@ def test_round_rejects_unusable_rollouts(round_inputs, tmp_path):
         aggregate.read_rollout(round_inputs.demos / TASK / "clean" / "0.hdf5", TASK)
     with pytest.raises(ValueError, match="Cannot hold out"):
         build(round_inputs, name="many", heldout=7)
+
+
+# The evaluator renders larger images than the demonstrations hold (640x360 and 400x300 against 480x270 and 320x240).
+LARGE_HEAD, LARGE_TOUCH = (72, 128, 3), (60, 80, 3)
+
+
+def test_round_shrinks_rollouts_rendered_larger_than_the_demonstrations(round_inputs, tmp_path):
+    from rlinf.data.datasets.openpi_pytorch.univtac import UniVTACHDF5Dataset
+    from rlinf.data.datasets.openpi_pytorch.univtac.univtac_sft_data_loader import _load_stats
+
+    large = tmp_path / "large" / TASK
+    write_rollout(large, 2000199, 5, "success")  # already the demonstrations' size
+    sources = [
+        write_rollout(large, 2000200 + index, 5, "failed", head_shape=LARGE_HEAD, touch_shape=LARGE_TOUCH)
+        for index in range(3)
+    ]
+    before = {path: aggregate.sha256_file(path) for path in sources}
+    manifest = build(round_inputs, name="large", rollout_dirs=[large.parent], heldout=1)
+    assert {path: aggregate.sha256_file(path) for path in sources} == before  # the recordings are only read
+    reference = {stream: tuple(shape) for stream, shape in manifest["image_shapes"].items()}
+    assert reference["observation/head/rgb"] == HEAD_SHAPE[:2] and reference["tactile/left_gsmini/rgb"] == TOUCH_SHAPE[:2]
+    resized = 0
+    for split in manifest["splits"].values():
+        directory = Path(split["root"]) / TASK / "clean"
+        for episode in split["episodes"]:
+            placed = directory / f"{episode['index']}.hdf5"
+            assert aggregate.image_shapes(placed) == reference  # every file of both splits, whatever it was
+            if episode["kind"] == "demo" or episode["seed"] == 2000199:
+                assert placed.is_symlink() and "resized_from" not in episode
+                continue
+            resized += 1
+            assert not placed.is_symlink()
+            assert episode["resized_from"]["observation/head/rgb"] == list(LARGE_HEAD[:2])
+            assert episode["resized_from"]["tactile/right_gsmini/rgb_marker"] == list(LARGE_TOUCH[:2])
+            with h5py.File(episode["source"], "r") as old, h5py.File(placed, "r") as new:
+                assert json.loads(new.attrs["resized_from"]) == episode["resized_from"]
+                assert {name: new.attrs[name] for name in old.attrs} == dict(old.attrs)
+                for stream in ("embodiment/joint", "embodiment/ee", "rollout/action", "rollout/replan", "step"):
+                    assert np.array_equal(new[stream][:], old[stream][:]) and new[stream].dtype == old[stream].dtype
+                # the same picture, smaller, with the channels where they were
+                for stream, blue in (("observation/head/rgb", 40), ("tactile/left_gsmini/rgb", 120)):
+                    native, small = aggregate._decode_image(old[stream][2]), aggregate._decode_image(new[stream][2])
+                    expected = cv2.resize(native, small.shape[1::-1], interpolation=cv2.INTER_AREA)
+                    assert np.abs(small.astype(np.int16) - expected.astype(np.int16)).mean() < 2.0
+                    assert abs(float(small[..., 2].mean()) - blue) < 4.0
+        assert split["rollout_resized"] == sum("resized_from" in episode for episode in split["episodes"])
+    assert resized == 3
+
+    # What failed on the first real rollouts: the loader stacks a demonstration frame and a rollout frame.
+    train = manifest["splits"]["train"]
+    assert "resized_from" in train["episodes"][-1]
+    dataset = UniVTACHDF5Dataset(
+        train["root"], TASK, HORIZON, episode_start=0, episode_end=len(train["episodes"]) - 1,
+        use_tactile=True, tactile_preprocess_profile=PROFILE, camera_type="head",
+    )
+    first, last = dataset[0], dataset[len(dataset) - 1]
+    for key in ("observation/head_rgb", "observation/left_tactile_rgb", "observation/right_tactile_rgb"):
+        assert np.stack([first[key], last[key]]).shape[1:] == first[key].shape
+    _load_stats(  # sizes and mtimes of the copies, not of the recordings
+        train["norm_stats"], expected_task=TASK, expected_action_horizon=HORIZON,
+        expected_episodes=dataset.episode_lengths, expected_episode_paths=dataset.episode_paths,
+    )
+    dataset.close()
+    assert aggregate.plan(round_inputs.tmp / "rounds" / "large", micro_batch=2, world_size=1)["frames"] == train["frames"]
+
+
+def test_round_refuses_rollouts_it_cannot_bring_to_the_demonstrations_size(round_inputs, tmp_path):
+    wide = tmp_path / "wide" / TASK
+    write_rollout(wide, 2000300, 4, "failed", head_shape=(72, 100, 3))
+    with pytest.raises(ValueError, match="aspect ratio"):
+        build(round_inputs, name="wide", rollout_dirs=[wide.parent], heldout=0)
+    small = tmp_path / "small" / TASK
+    write_rollout(small, 2000301, 4, "failed", touch_shape=(24, 32, 3))
+    with pytest.raises(ValueError, match="only shrinking"):
+        build(round_inputs, name="small", rollout_dirs=[small.parent], heldout=0)
+    # decided before anything is written
+    assert not (round_inputs.tmp / "rounds" / "wide").exists() and not (round_inputs.tmp / "rounds" / "small").exists()
+    image = smooth_image(HEAD_SHAPE, 3, 40)
+    assert aggregate._encode_image(image) == recorder.encode_jpeg(image)  # one encoding on both sides
 
 
 @pytest.mark.parametrize("frames,micro_batch,world_size", [(60578, 8, 1), (60578, 16, 1), (60578, 8, 8), (1000, 8, 2), (8578, 64, 1)])

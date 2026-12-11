@@ -43,7 +43,7 @@ Copy or symlink `scripts/opsd` into a SimpleTouch checkout as `scripts/opsd`, or
 | `scripts/opsd/collect/driver.py`, `sim_python.sh` | start SimpleTouch's evaluator driver unchanged with the recorder attached to the plugin at import time |
 | `scripts/opsd/collect_rollouts.sh` | simulator-side launcher: SimpleTouch's `eval_simpletac.sh` on fresh seeds, recording |
 | `scripts/opsd/collect/tunnel.sh`, `sync_rollouts.sh` | reverse SSH tunnel that reconnects; pull finished episodes while collecting |
-| `scripts/opsd/aggregate.py` | builds a round: links to demonstrations and rollouts, a held-out split by seed, statistics files derived from the teacher's |
+| `scripts/opsd/aggregate.py` | builds a round: links to demonstrations and rollouts (a rollout recorded at another image size is copied with its images shrunk to the demonstrations'), a held-out split by seed, statistics files derived from the teacher's |
 | `scripts/opsd/init_from_student.py` | the student's initial weights for a round, from an earlier OPSD training checkpoint (bitwise, lineage checked) |
 | `scripts/opsd/config/opsd_round/onpolicy.yaml`, `train_onpolicy.sh` | overlay and launcher of one round: constant learning rate after a short warm-up, a checkpoint per pass |
 | `scripts/opsd/heldout_loss.py` | the velocity loss on the held-out rollouts, on identical draws for every checkpoint |
@@ -113,14 +113,15 @@ One round, for `insert_hole` (paths are examples; no host name is needed in any 
 
 ```bash
 # 1. Training machine: serve the current student, vision-only, and open the tunnel (each in its own tmux).
-CKPT_PATH=/path/to/eval_bundle_or_checkpoint/global_step_3000 TASK=insert_hole USE_TACTILE=false PORT=8000 GPU_ID=0 \
+#    <N> is one training step throughout: the student that acts is the student the round starts from.
+CKPT_PATH=/path/to/eval_bundle_or_checkpoint/global_step_<N> TASK=insert_hole USE_TACTILE=false PORT=8000 GPU_ID=0 \
     bash $SIMPLETOUCH_ROOT/scripts/univtac/serve_simpletac.sh
 OPSD_SIM_HOST=<ssh alias of the simulation machine> PORT=8000 bash scripts/opsd/collect/tunnel.sh
 
 # 2. Simulation machine, in the environment SimpleTouch's eval_simpletac.sh needs. Two episodes first.
-export SIMPLETOUCH_ROOT=/path/to/SimpleTouch OPSD_COLLECT_DIR=/local/disk/rollouts_r1 OPSD_COLLECT_TAG=opsd_insert_hole_gs3000
+export SIMPLETOUCH_ROOT=/path/to/SimpleTouch OPSD_COLLECT_DIR=/local/disk/rollouts_r1 OPSD_COLLECT_TAG=opsd_insert_hole_gs<N>
 OPSD_TASK=insert_hole OPSD_EPISODES=2 bash /path/to/scripts/opsd/collect_rollouts.sh
-#    ... check the two files on the training machine (step 3, then 'aggregate.py build --heldout 0' on them), then the rest:
+#    ... check the two files on the training machine (step 3, 'aggregate.py build --heldout 0' on them, then the preflight of step 4), then the rest:
 OPSD_TASK=insert_hole OPSD_EPISODES=218 OPSD_START_SEED=<printed by the launcher if the default overlaps> \
     bash /path/to/scripts/opsd/collect_rollouts.sh
 
@@ -130,7 +131,7 @@ python scripts/opsd/aggregate.py build --task insert_hole --demos $SIMPLETOUCH_D
     --rollouts /path/to/rollouts_r1 --teacher-norm-stats $TEACHER/norm_stats.json --heldout 20 --output /path/to/rounds/insert_hole_r1
 
 # 4. Start the round from the student that collected the data.
-python scripts/opsd/init_from_student.py --checkpoint /path/to/opsd_insert_hole/checkpoints/global_step_3000 \
+python scripts/opsd/init_from_student.py --checkpoint /path/to/opsd_insert_hole/checkpoints/global_step_<N> \
     --teacher $TEACHER --output /path/to/opsd_init/insert_hole_r1
 export OPSD_ROUND_ROOT=/path/to/rounds/insert_hole_r1 OPSD_ROUND_NAME=r1 OPSD_STUDENT_INIT=/path/to/opsd_init/insert_hole_r1
 export SIMPLETOUCH_OUTPUT_ROOT=/abs/path/outputs OPSD_PASSES=3        # plus TEACHER, T3, tokenizer variables as above
@@ -149,6 +150,7 @@ How the pieces behave:
 - **Which episodes are kept.** Those the evaluator scored `success` or `failed`, read from its own worker metadata under the episode's seed. An episode that raised (`error`) is dropped. An episode whose score is not known yet stays as `<seed>.hdf5.partial` and is resolved by the next run. An observation that cannot be recorded (for example a task config without `rgb_marker`) stops the whole collection instead of failing every seed in turn.
 - **Lost tunnel or server.** The simulator advances only inside `task.take_action`, so the recorder waits inside the request, reconnects and sends the same request again; the episode continues. If another checkpoint answers, or none for `OPSD_COLLECT_RECONNECT_TIMEOUT` (default 1800 s), the collection stops. The recorder puts its own limit on every wait, because SimpleTouch's client has none: its constructor retries a refused connection without end (it swallows every `OSError`), and a request waits for its answer without end. A request unanswered for `OPSD_COLLECT_RESPONSE_TIMEOUT` (default 300 s) counts as a lost connection. Only the first connection, made by the plugin before the recorder exists, still waits without limit, as in a plain evaluation: start the server and the tunnel first.
 - **The round's statistics file.** SimpleTouch's loader checks every episode (frames, size, mtime) against the episode list inside `norm_stats.json`. `aggregate.py` therefore writes a derived file: the teacher's statistics unchanged, the episode list replaced. Build the round on the training machine after the files have arrived, because of the mtime check; `aggregate.py plan` (run by the launcher) repeats that check before any GPU is used. The teacher's checkpoint loader accepts only its own bundled file, so `OPSDSftWorker` loads the teacher with that one, and `validate_training_config` requires the two files' statistics to be equal.
+- **Image sizes.** SimpleTouch's loader stacks the decoded frames of a batch as they are; resizing happens later, in the model. The evaluator's frozen runtime renders 640x360 camera images and 400x300 tactile images, the published demonstrations hold 480x270 and 320x240 (the same aspect ratios), so a batch with both cannot be stacked. The recorder keeps what the simulator delivered, which is what the acting policy's server received. `aggregate.py build` reads the sizes from the demonstrations and, for a rollout that differs, puts a copy into the round instead of a link: every image shrunk by area averaging and encoded again as the recorder does, everything else unchanged, the sizes it had in `round.json` and in the copy's `resized_from` attribute. A different aspect ratio or a rollout smaller than the demonstrations stops the build before anything is written. The copies take about 60% of the recordings' space again, per round. The `rgb_marker` images of that runtime show another marker grid than the demonstrations' and should not be used as if they were the same; the teacher reads `rgb`.
 - **Schedule.** A round is a new run in its own output directory (`opsd_onpolicy_<task>_<round name>`; the launcher refuses an existing one). 100 warm-up steps, then constant 2.5e-5. `runner.max_steps` is `OPSD_PASSES` times the loader's steps per epoch, with a checkpoint after each pass.
 - **Round init.** `init_from_student.py` writes the checkpoint's float32 tensors unchanged. The first phase's init was the teacher as SimpleTouch's evaluator loads it, in bfloat16; the acting policy on the server is also the bfloat16 cast of the checkpoint. The training model holds float32 parameters (the step-3000 checkpoint is float32 throughout, and so is the model as its config creates it), so a round continues from exactly the weights the first phase ended with.
 - **Held-out loss.** It is the training loss, augmentation included, on frames no round trained on. A frame's query step and noise depend only on the frame; the augmentation is drawn per batch, so compare checkpoints at the same `--batch-size` and `--stride` (both are in the report). Paths come from the checkpoint's `config.yaml`; `--teacher`, `--tactile-encoder` and `--tokenizer` replace them if the files moved, and a teacher other than the one the student was distilled from is refused.
@@ -191,10 +193,10 @@ On-policy rounds (`tests/test_onpolicy.py`); the simulator and the client plugin
    - A dropped connection is waited out and the same request repeated; another server, or none within the time limit, stops the collection with an exception the evaluator's `except Exception` cannot swallow. The time limit holds when the request is never answered and when connecting never returns. With SimpleTouch's real `WebsocketClientPolicy` over a real local socket: a server that is away for a second is waited for and answers the repeated request; a port that still accepts with nothing behind it ends the collection at the limit.
    - The driver, run as a real subprocess through `sim_python.sh`: the evaluator sees its own command line and sibling modules, an episode is recorded; status 3 if the policy is never constructed; status 4 at once when the recorder aborts; the evaluator's or the plugin's own exception before the policy exists leaves with its traceback and status 1; refusal if the plugin file or the tag is missing.
    - `collect_rollouts.sh` against a stand-in `eval_simpletac.sh`: the evaluator is started through `sim_python.sh` with the plain driver, fresh seeds and no tactile input to the policy; a first run with no rollout directory works; a recorded seed and the benchmark's seeds are refused.
-8. **Round.** Links plus derived statistics pass SimpleTouch's `_load_stats` with the dataset's own episode lengths and paths, for both splits, and the teacher's original file does not (the check is real). Held-out seeds are disjoint from training and reproducible. In the next round the earlier held-out seeds are carried over, the rollouts trained on before stay in training, new held-out seeds come only from new rollouts, and a missing earlier rollout directory is an error. A changed source file, a seed recorded twice, a wrong task, an unscored episode, a rollout without touch and another task's statistics are rejected. `steps_per_pass` equals `len(loader) // accumulation` of a real `DistributedSampler`/`DataLoader` pair.
+8. **Round.** Links plus derived statistics pass SimpleTouch's `_load_stats` with the dataset's own episode lengths and paths, for both splits, and the teacher's original file does not (the check is real). Rollouts with larger images than the demonstrations' are copied with the demonstrations' sizes in both splits (same picture, same channel order, other streams and attributes equal, recordings untouched), a demonstration frame and such a rollout frame stack, the copies pass the loader's check, and a rollout of the same size stays a link; another aspect ratio or a smaller rollout is refused before anything is written. Held-out seeds are disjoint from training and reproducible. In the next round the earlier held-out seeds are carried over, the rollouts trained on before stay in training, new held-out seeds come only from new rollouts, and a missing earlier rollout directory is an error. A changed source file, a seed recorded twice, a wrong task, an unscored episode, a rollout without touch and another task's statistics are rejected. `steps_per_pass` equals `len(loader) // accumulation` of a real `DistributedSampler`/`DataLoader` pair.
 9. **Round init and training-side changes.** `init_from_student` output is bitwise the checkpoint (float32 kept), loads strictly, records the parent, and rejects a checkpoint distilled from another teacher or a state that is not a vision-only student. Statistics that differ from the teacher's are rejected; the teacher's loading config points at its own file. The unreduced loss averages to the training loss; the held-out loss is identical across repeated calls and uses q = i mod 10 for frame i, with noise that does not depend on the batch a frame is in. The overlay composes (constant schedule, own experiment name, still velocity-only per-sample OPSD); `openpi_constant` warms up then stays at 2.5e-5; the launcher passes the round's sizes and refuses an existing output directory. Every shell script under `scripts/opsd` parses (`bash -n`); `sync_rollouts.sh` in single-pass mode exits with the transfer's status.
 
-Not covered by any test or CPU check (the first real run must check them): the recorder inside the real simulator (live observation layout, `rgb_marker` availability, the import hook under Isaac's Python), serving and the tunnel, the Ray/FSDP launch and a training step of a round, and `heldout_loss.py`'s model and data loading (only its loss function is tested).
+Not covered by any test or CPU check: the Ray/FSDP launch and a training step of a round, `heldout_loss.py`'s model and data loading (only its loss function is tested), and whether the simulator process exits by itself when the evaluator fails during start-up. The recorder inside the real simulator, serving and the tunnel were checked by the two-episode run in the record below.
 
 **Test status:** see the run record at the bottom of this file.
 
@@ -252,3 +254,21 @@ recorder is bounded (checked against the real client: with a closed port its con
 after 12 s and would not have returned); the shim no longer hides an exception raised before the policy
 exists; the next round cannot hold out rollouts an earlier round trained on; the held-out noise no longer
 depends on the batch size.
+
+2026-12-10, first real collection: two episodes of the insert_hole step-1000 student, served vision-only on the
+training machine and reached through the tunnel.
+
+- Both episodes were scored and kept (160 and 161 frames; 29 MB each; the evaluator's own output, videos included,
+  1 MB for both). About 80 s per episode once the simulator is up. The simulator exited by itself with status 0.
+- The tunnel's ssh was stopped once during the first episode: the recorder reported the lost server, the tunnel script
+  reconnected after its 5 s pause, the recorder repeated the request and the episode finished as a success.
+- The recorded files hold the demonstrations' stream names and types, the same channel order, and joint values of
+  the demonstrations' kind and magnitude; replans every 25 steps; each executed arm action equals the next recorded
+  joint state to three decimals.
+- Found: the runtime renders larger images than the demonstrations hold (see "Image sizes" above), so the preflight
+  failed in the loader's `np.stack` on its first-and-last-frame batch. With the conversion in `aggregate.py` the
+  preflight passes on 50 demonstrations plus the two rollouts (8738 frames, 136 steps per pass). Measured on those
+  rollouts at the model's input size, in grey levels of 255: the conversion changes a tactile image by 0.7 on average
+  (99th percentile 4), where contact changes it by 5 to 13 (99th percentile 33 to 76); a head image by 1.3 (99th
+  percentile 11), nearly all of it from resampling, 0.2 from the second JPEG encoding.
+- Tests after the change: `49 passed`.
