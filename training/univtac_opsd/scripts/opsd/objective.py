@@ -103,13 +103,20 @@ def opsd_velocity_loss(
     noise: torch.Tensor | None = None,
     query_index=None,
     generator: torch.Generator | None = None,
+    reduction: str = "mean",
 ) -> torch.Tensor:
     """MSE between student and frozen-teacher velocity at the student's own sampler points.
 
     per_batch: ``query_index`` is an int (or None); delegates to SimpleTouch.
     per_sample: ``query_index`` is a [B] integer tensor (or None).
+    reduction: 'mean' (the training loss) or 'none' ([B], each sample's mean over horizon
+    and action dimensions; per_sample only). The mean of 'none' is 'mean'.
     """
+    if reduction not in ("mean", "none"):
+        raise ValueError(f"unknown reduction {reduction!r}")
     if query_mode == "per_batch":
+        if reduction != "mean":
+            raise ValueError("per_batch supports only reduction='mean'")
         loss, _ = distillation_losses(
             student, teacher, observation, num_steps=num_steps, collect_features=False,
             noise=noise, query_index=query_index,
@@ -142,4 +149,7 @@ def opsd_velocity_loss(
     student_velocity, _ = _predict_at_query(student, visual, query_state, query_time, collect_features=False)
     if student_velocity.shape != teacher_velocity.shape or tuple(student_velocity.shape) != action_shape:
         raise ValueError("Velocity matching requires full, aligned action tensors")
+    if reduction == "none":
+        squared = F.mse_loss(student_velocity.float(), teacher_velocity.detach().float(), reduction="none")
+        return squared.mean(dim=(1, 2))
     return F.mse_loss(student_velocity.float(), teacher_velocity.detach().float())

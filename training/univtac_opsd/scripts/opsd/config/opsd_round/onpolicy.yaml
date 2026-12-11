@@ -1,0 +1,23 @@
+# @package _global_
+# One on-policy OPSD round. Apply after the OPSD overlay:
+#   '+tacittouch=univtac' '+opsd=univtac' '+opsd_round=onpolicy'
+# (train_onpolicy.sh does this and sets the values that depend on the round's size:
+# data.episode_end, runner.max_steps, runner.save_interval, actor.optim.total_training_steps.)
+#
+# Differences from the first OPSD phase (opsd/univtac.yaml):
+# - the data is a round built by aggregate.py (demonstrations + recorded student rollouts);
+# - the student starts from an earlier OPSD checkpoint (init_from_student.py), so the
+#   learning rate does not decay: 100 warm-up steps for the fresh optimiser, then constant
+#   2.5e-5. SimpleTouch's openpi_constant warms up from peak/(warmup+1) like openpi_cosine;
+#   actor.optim.min_lr is not read by it;
+# - a checkpoint after every pass over the data, in an output directory of its own.
+
+runner:
+  logger:
+    experiment_name: opsd_onpolicy_${data.task}_${oc.env:OPSD_ROUND_NAME}
+
+actor:
+  optim:
+    lr: 2.5e-5
+    lr_warmup_steps: 100
+    lr_scheduler: openpi_constant

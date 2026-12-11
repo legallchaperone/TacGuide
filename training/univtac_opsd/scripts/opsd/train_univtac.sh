@@ -33,7 +33,7 @@ export EMBODIED_PATH="$simpletouch_root/examples/sft"
 export PYTHONPATH="$simpletouch_root:$opsd_root:$simpletouch_root/packages/openpi-client/src${PYTHONPATH:+:$PYTHONPATH}"
 
 : "${SIMPLETOUCH_DATA_ROOT:?Set the UniVTAC dataset root}"
-: "${SIMPLETOUCH_NORM_STATS_PATH:?Set the task normalization stats (the teacher's norm_stats.json)}"
+: "${SIMPLETOUCH_NORM_STATS_PATH:?Set the task normalization stats (norm_stats.json of the teacher)}"
 : "${SIMPLETOUCH_T3_PATH:?Set the T3-large encoder directory}"
 : "${SIMPLETOUCH_TOKENIZER_PATH:?Set the PaliGemma tokenizer path}"
 : "${TACITTOUCH_TEACHER_CHECKPOINT:?Set the completed SimpleTouch teacher checkpoint directory}"

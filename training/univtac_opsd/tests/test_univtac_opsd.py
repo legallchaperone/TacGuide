@@ -210,6 +210,9 @@ def test_overlay_config_composes_to_the_gc_opsd_recipe(monkeypatch):
 
     monkeypatch.setenv("EMBODIED_PATH", str(SIMPLETOUCH_ROOT / "examples/sft"))
     monkeypatch.setenv("OPSD_STUDENT_INIT", "/init")
+    # The TacitTouch overlay reads these two from the environment, as the launcher sets them.
+    monkeypatch.setenv("TACITTOUCH_TEACHER_CHECKPOINT", "/teacher/global_step_20000")
+    monkeypatch.setenv("SIMPLETOUCH_T3_PATH", "/t3_large")
     with initialize_config_dir(config_dir=str(SIMPLETOUCH_ROOT / "examples/sft/config"), version_base="1.1"):
         cfg = compose(
             config_name="simpletac_univtac",
