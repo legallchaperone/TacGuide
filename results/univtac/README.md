@@ -44,11 +44,11 @@ Checkpoint 来自 cwx 训练，通过 HF `cwx-umich/tacguide-ckpts` 传输。
 | per-sample q · **put_bottle_in_shelf** | 1000 | 28 | `opsd_put_bottle_in_shelf/global_step_1000` | 2026-12-10 |
 | per-sample q · **lift_bottle** | 1000 | 93 | `opsd_lift_bottle/global_step_1000` | 2026-12-10 |
 | per-sample q · **pull_out_key** | 1000 | 32 | `opsd_pull_out_key/global_step_1000` | 2026-12-10 |
-| per-sample q · **pull_out_key** | 3000 | 35 | `opsd_pull_out_key/global_step_3000`（cwx 直传评测；HF 待补推） | 2026-12-10 |
+| per-sample q · **pull_out_key** | 3000 | 35 | `opsd_pull_out_key/global_step_3000` | 2026-12-10 |
 | per-sample q · **lift_can**（head+wrist） | 1000 | 63 | `opsd_lift_can/global_step_1000` | 2026-12-10 |
 | per-sample q · **insert_tube**（head+wrist，H25） | 1000 | 59（3 个种子 0/46/88 环境运动规划报错，计为失败；去掉后 59/97） | `opsd_insert_tube/global_step_1000` | 2026-12-10 |
 | per-sample q · **lift_bottle** | 3000 | 99（唯一失败是种子 7；同种子教师 100、TacitTouch 94、step1000 93） | `opsd_lift_bottle/global_step_3000` | 2026-12-10 |
-| per-sample q · **lift_can**（head+wrist） | 3000 | 71（同种子教师 65、step1000 63；对教师配对 14 vs 8） | `opsd_lift_can/global_step_3000`（cwx 直传评测；HF 待补推） | 2026-12-10 |
+| per-sample q · **lift_can**（head+wrist） | 3000 | 71（同种子教师 65、step1000 63；对教师配对 14 vs 8） | `opsd_lift_can/global_step_3000` | 2026-12-10 |
 | per-sample q · **insert_tube**（head+wrist，H25） | 3000 | 60（5 个种子 0/3/46/64/98 环境运动规划报错，计为失败；去掉后 60/95；对 step1000 配对 16 vs 15） | `opsd_insert_tube/global_step_3000` | 2026-12-10 |
 | 全 q（query_mode=all） | 3000 | 20 | `univtac_insert_hole_OPSD_allq/global_step_3000` | 2026-12-08 |
 
